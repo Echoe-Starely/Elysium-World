@@ -2,7 +2,7 @@
 
 Elysium World 是 Elysium OS 的网络应用。它解析订阅和规则，为连接选择出口，并在路由器上处理 DNS、TCP 和 UDP 流量。
 
-This repository contains the Rust routing core, configuration library and offline tests for Elysium OS. The management console and gateway ship with the OS.
+这里提供 Rust 编写的路由核心、配置库和离线测试。管理界面和网关随 Elysium OS 一起安装。
 
 ## 源码导航
 
@@ -13,7 +13,7 @@ This repository contains the Rust routing core, configuration library and offlin
 | [fixtures](crates/elysium-world/fixtures) | 使用示例域名的订阅样本 |
 | [tests](tests) | HTTP/3 示例和隔离网络回归 |
 
-首批源码对应 Elysium OS **r1276** 内置的 World 核心。两个 crate 各有自己的 `Cargo.lock`。请保留[测试用网段规则](Documentation/Development/World/20261127-ip-routing/telegram-rules.yaml)，核心测试会在编译时读取此文件。
+首个版本对应 Elysium OS **r1276** 内置的 World 核心。两个 crate 各有自己的 `Cargo.lock`。请保留[测试用网段规则](Documentation/Development/World/20261127-ip-routing/telegram-rules.yaml)，核心测试会在编译时读取此文件。
 
 ## 本地测试
 
