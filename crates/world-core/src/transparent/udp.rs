@@ -1,0 +1,782 @@
+use super::packet::{Endpoints, Ingress};
+use crate::{
+    diagnostics::{RejectReason, Source},
+    dns,
+    profile::Route,
+    runtime::{Runtime, Snapshot},
+    socks::Target,
+    udp_route,
+};
+use std::collections::HashMap;
+use std::io;
+use std::net::IpAddr;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
+use tokio::task::JoinSet;
+use tokio::time::{Instant, sleep_until, timeout};
+
+const UDP_IDLE: Duration = Duration::from_secs(120);
+const RECEIVE_RETRY_DELAY: Duration = Duration::from_millis(25);
+const FLOW_QUEUE_CAPACITY: usize = 128;
+const BUFFER_BYTES: usize = 16 * 1024 * 1024;
+// A slow policy resolver must leave workers and packet storage for established
+// flows and for routes which can be selected from the domain alone.
+const MAX_POLICY_LOOKUPS: usize = 64;
+const LOOKUP_BUFFER_BYTES: usize = BUFFER_BYTES / 4;
+
+fn unselected_failure(stage: &'static str, error: &io::Error) {
+    Source::TransparentUdp.failure(stage, error.kind());
+    crate::path_events::udp(
+        stage,
+        error,
+        &crate::path_events::Path::from_route(None),
+        None,
+    );
+}
+
+fn retry_receive(kind: io::ErrorKind) -> bool {
+    matches!(
+        kind,
+        io::ErrorKind::Interrupted
+            | io::ErrorKind::WouldBlock
+            | io::ErrorKind::ConnectionAborted
+            | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::ConnectionReset
+            | io::ErrorKind::NetworkDown
+            | io::ErrorKind::NetworkUnreachable
+            | io::ErrorKind::HostUnreachable
+            | io::ErrorKind::OutOfMemory
+            | io::ErrorKind::InvalidInput
+            | io::ErrorKind::TimedOut
+            | io::ErrorKind::Other
+    )
+}
+
+fn retry_receive_error(error: &io::Error) -> bool {
+    retry_receive(error.kind())
+        || matches!(
+            error.raw_os_error(),
+            Some(libc::ENOBUFS | libc::ENETRESET | libc::EHOSTDOWN | libc::EPROTO)
+        )
+}
+
+struct Queued {
+    bytes: Vec<u8>,
+    _budget: OwnedSemaphorePermit,
+    lookup_budget: Option<OwnedSemaphorePermit>,
+}
+
+impl Queued {
+    fn reserve_for_lookup(&mut self, pool: &Arc<Semaphore>) -> bool {
+        self.lookup_budget = pool
+            .clone()
+            .try_acquire_many_owned((self.bytes.len() + 64) as u32)
+            .ok();
+        self.lookup_budget.is_some()
+    }
+}
+
+struct PolicyPath {
+    route: Route,
+    addresses: Vec<IpAddr>,
+    private_peer: Option<IpAddr>,
+}
+
+enum RoutePlan {
+    Ready(Route, String, Vec<String>, RejectReason),
+    Resolve(OwnedSemaphorePermit),
+}
+
+struct FirstDatagram {
+    packet: Queued,
+    sent: oneshot::Sender<Instant>,
+    answered: oneshot::Sender<()>,
+    retry_initial: Option<Duration>,
+}
+
+struct ActiveFlow {
+    id: u64,
+    packets: mpsc::Sender<Queued>,
+    approved: watch::Sender<u64>,
+    profile_id: String,
+    fingerprint: [u8; 32],
+    policy_target: Target,
+    shared_candidates: Vec<Target>,
+    address: Option<std::net::IpAddr>,
+    path: Arc<OnceLock<PolicyPath>>,
+}
+
+impl ActiveFlow {
+    fn literal_identity_current(&self, runtime: &Runtime, peers: Endpoints) -> bool {
+        if self.address.is_none()
+            || !self.path.get().is_some_and(|path| {
+                matches!(path.route, Route::DesktopFront) || path.private_peer.is_some()
+            })
+        {
+            return true;
+        }
+        // Real-IP desktop and private literal grants depend on this client's
+        // current DNS attribution, which can change before the five-tuple ends.
+        let Ok(original) = super::original_target(peers.destination) else {
+            return false;
+        };
+        let policy = runtime.snapshot().dns();
+        dns::real_target(policy.as_deref(), peers.client.ip(), original)
+            .is_ok_and(|current| current == self.policy_target)
+    }
+
+    fn revalidate(&self, snapshot: &Snapshot, peers: Endpoints) -> bool {
+        let Snapshot::Managed {
+            id,
+            generation,
+            profile,
+            ..
+        } = snapshot
+        else {
+            return false;
+        };
+        let previous = *self.approved.borrow();
+        if previous == *generation {
+            return true;
+        }
+        // Coalesced publications may include a revocation. Never bridge an unseen
+        // generation or carry a connected socket across a change of configuration.
+        let Some(path) = self.path.get() else {
+            return false;
+        };
+        if previous.checked_add(1) != Some(*generation)
+            || self.profile_id != *id
+            || self.fingerprint != profile.fingerprint()
+        {
+            return false;
+        }
+        let client = peers.client.ip();
+        let source = crate::profile::ProcessOrigin::transparent(client);
+        let route = if !self.shared_candidates.is_empty() {
+            snapshot
+                .decide_or_resolve_shared(&self.shared_candidates, self.address, source)
+                .map(|(route, _, _, _)| ("", route))
+        } else if let Some((route, _, _, _)) =
+            snapshot.desktop_front(client, &self.policy_target, self.address, true)
+        {
+            Some(("DIRECT", route))
+        } else if path.addresses.is_empty() {
+            Some(snapshot.policy_route(&self.policy_target, self.address, source))
+        } else {
+            snapshot.resolved_policy_route(&self.policy_target, &path.addresses, source)
+        };
+        if route.is_none_or(|(_, route)| !path.route.same(route)) {
+            return false;
+        }
+        if let Some(peer) = path.private_peer
+            && !super::original_target(peers.destination).is_ok_and(|target| {
+                snapshot.private_direct_peer(&path.route, &target, &self.policy_target, source)
+                    == Some(peer)
+            })
+        {
+            return false;
+        }
+        self.approved.send_replace(*generation);
+        true
+    }
+}
+
+fn quic_initial(port: u16, packet: &[u8]) -> bool {
+    if port != 443 || packet.len() < 1200 || packet[0] & 0xc0 != 0xc0 {
+        return false;
+    }
+    let kind = (packet[0] >> 4) & 3;
+    matches!(
+        (&packet[1..5], kind),
+        ([0, 0, 0, 1], 0) | ([0x6b, 0x33, 0x43, 0xcf], 1)
+    )
+}
+
+fn quic_varint(input: &mut &[u8]) -> Option<usize> {
+    let (encoded, rest) = input.split_at_checked(1 << (input.first()? >> 6))?;
+    *input = rest;
+    let value = encoded[1..]
+        .iter()
+        .fold(u64::from(encoded[0] & 0x3f), |value, &byte| {
+            (value << 8) | u64::from(byte)
+        });
+    usize::try_from(value).ok()
+}
+
+fn quic_initial_ends_datagram(packet: &[u8]) -> Option<bool> {
+    let mut rest = packet.get(5..)?;
+    for _ in 0..2 {
+        let (&len, id) = rest.split_first()?;
+        if len > 20 {
+            return None;
+        }
+        rest = id.get(usize::from(len)..)?;
+    }
+    let token_len = quic_varint(&mut rest)?;
+    rest = rest.get(token_len..)?;
+    let payload_len = quic_varint(&mut rest)?;
+    Some(payload_len >= 17 && payload_len == rest.len())
+}
+
+// Only actual packets from the intercepted client can trigger an error. Bound the
+// aggregate error rate and restrict delivery to the interface that received them.
+struct ErrorRate {
+    window: Instant,
+    count: u16,
+}
+impl ErrorRate {
+    fn allow(&mut self) -> bool {
+        if self.window.elapsed() >= Duration::from_secs(1) {
+            self.window = Instant::now();
+            self.count = 0;
+        }
+        if self.count >= 128 {
+            return false;
+        }
+        self.count += 1;
+        true
+    }
+}
+
+fn reject_initial(peers: Endpoints, packet: &[u8], errors: &Mutex<ErrorRate>) {
+    if quic_initial(peers.destination.port(), packet)
+        && errors.lock().expect("UDP error limiter").allow()
+        && let Ok(quote) = peers.unreachable_quote(packet)
+    {
+        let _ = peers.unreachable(&quote);
+    }
+}
+
+struct NewFlow {
+    snapshot: Arc<Snapshot>,
+    peers: Endpoints,
+    target: Target,
+    policy_target: Target,
+    path: Arc<OnceLock<PolicyPath>>,
+    generation: u64,
+    approved: watch::Receiver<u64>,
+    changes: watch::Receiver<u64>,
+    errors: Arc<Mutex<ErrorRate>>,
+    initial_budget: Duration,
+}
+
+impl NewFlow {
+    async fn open(
+        mut self,
+        runtime: &Runtime,
+        mut first: Queued,
+        packets: mpsc::Receiver<Queued>,
+        plan: RoutePlan,
+    ) {
+        let origin = crate::profile::ProcessOrigin::transparent(self.peers.client.ip());
+        let dns_policy = self.snapshot.dns();
+        let (route, policy, chain, target, reject_reason) = match plan {
+            RoutePlan::Ready(route, policy, chain, reason) => {
+                (route, policy, chain, self.target, reason)
+            }
+            RoutePlan::Resolve(slot) => {
+                let decision = dns::scope(
+                    dns_policy.clone(),
+                    dns::policy::with_dial_budget(
+                        runtime.budget,
+                        self.snapshot.resolve_route(&self.policy_target, origin),
+                    ),
+                );
+                let result = tokio::select! {
+                    biased;
+                    _ = self.changes.wait_for(|epoch| *epoch != self.generation) => return,
+                    resolution = timeout(runtime.budget, decision) => resolution.map_err(io::Error::from).and_then(|r| r),
+                };
+                drop(slot);
+                match result {
+                    Ok(r) => {
+                        if *self.changes.borrow() != self.generation {
+                            return;
+                        }
+                        let _ = self.path.set(PolicyPath {
+                            route: r.route.clone(),
+                            addresses: r.addresses,
+                            private_peer: None,
+                        });
+                        (r.route, r.policy, r.chain, r.pinned, r.reason)
+                    }
+                    Err(e) => {
+                        unselected_failure("policy-dns", &e);
+                        reject_initial(self.peers, &first.bytes, &self.errors);
+                        return;
+                    }
+                }
+            }
+        };
+        first.lookup_budget.take();
+        if matches!(route, Route::Reject) {
+            if *self.changes.borrow() == self.generation {
+                Source::TransparentUdp.policy_reject(reject_reason);
+                reject_initial(self.peers, &first.bytes, &self.errors);
+            }
+            return;
+        }
+        let cache = if crate::timing::udp_cache_enabled() {
+            self.snapshot.udp_rejections().cloned()
+        } else {
+            None
+        };
+        let event_path = self.snapshot.diagnostic_path(&route, &chain);
+        drop(self.snapshot);
+        let tracked = runtime.connections.start(
+            "udp",
+            self.peers.client,
+            self.policy_target.to_string(),
+            policy,
+            chain,
+        );
+        let connection_id = tracked.id();
+        let session = Session {
+            event_path,
+            connection_id,
+            peers: self.peers,
+            route: route.clone(),
+            target,
+            policy_target: self.policy_target,
+            path: self.path,
+            budget: runtime.budget,
+            initial_budget: self.initial_budget,
+            approved: self.approved,
+            changes: self.changes,
+            errors: self.errors,
+            cache,
+        };
+        dns::scope(
+            dns_policy,
+            crate::timing::measure_udp(connection_id, &route, session.run(first, packets)),
+        )
+        .await;
+    }
+}
+struct Session {
+    event_path: crate::path_events::Path,
+    connection_id: u64,
+    peers: Endpoints,
+    route: Route,
+    target: Target,
+    policy_target: Target,
+    path: Arc<OnceLock<PolicyPath>>,
+    budget: Duration,
+    initial_budget: Duration,
+    approved: watch::Receiver<u64>,
+    changes: watch::Receiver<u64>,
+    errors: Arc<Mutex<ErrorRate>>,
+    cache: Option<Arc<udp_route::RejectCache>>,
+}
+impl Session {
+    async fn run(mut self, first: Queued, packets: mpsc::Receiver<Queued>) {
+        let initial = quic_initial(self.peers.destination.port(), &first.bytes);
+        // The datagram can be replayed only when it carries a single Initial.
+        // A coalesced packet may carry 0-RTT application data.
+        let retry_initial = initial && quic_initial_ends_datagram(&first.bytes) == Some(true);
+        let quote = initial
+            .then(|| self.peers.unreachable_quote(&first.bytes).ok())
+            .flatten();
+        let (sent, mut first_sent) = oneshot::channel();
+        let (answered, mut first_reply) = oneshot::channel();
+        let approved = self.path.get().and_then(|path| {
+            path.private_peer
+                .as_ref()
+                .map(std::slice::from_ref)
+                .or_else(|| (!path.addresses.is_empty()).then_some(path.addresses.as_slice()))
+        });
+        let open_budget = if initial {
+            self.budget
+                .min(self.initial_budget.saturating_mul(3).max(Duration::from_secs(3)))
+        } else {
+            self.budget
+        };
+        let data = transfer(
+            self.peers,
+            &self.route,
+            &self.target,
+            &self.policy_target,
+            self.cache.as_deref(),
+            approved,
+            open_budget,
+            self.budget,
+            packets,
+            FirstDatagram {
+                packet: first,
+                sent,
+                answered,
+                retry_initial: retry_initial.then_some(self.initial_budget),
+            },
+        );
+        tokio::pin!(data);
+        let mut waiting = initial;
+        let mut sent = false;
+        let mut deadline = Instant::now();
+        let failure = loop {
+            // Do not poll the transfer (including its queued packets and pending
+            // dial) until ingress has checked this exact path after publication.
+            let published = *self.changes.borrow_and_update();
+            if self
+                .approved
+                .wait_for(|epoch| *epoch >= published)
+                .await
+                .is_err()
+            {
+                crate::timing::finish_connection("cancelled", self.peers.client.ip(), &self.policy_target);
+                return;
+            }
+            tokio::select! {
+                biased;
+                changed = self.changes.changed() => {
+                    if changed.is_err() { return; }
+                },
+                approval = self.approved.changed() => {
+                    if approval.is_err() {
+                        // Ingress removed this flow. Do not drain datagrams
+                        // queued under a superseded attribution or policy.
+                        crate::timing::finish_connection("cancelled", self.peers.client.ip(), &self.policy_target);
+                        return;
+                    }
+                }
+                Ok(()) = &mut first_reply, if waiting => waiting = false,
+                Ok(when) = &mut first_sent, if waiting && !sent => {
+                    // A healthy front may need several RTTs to establish the SOCKS
+                    // control and relay paths. Only silence after transmission is loss.
+                    deadline = when + self.initial_budget;
+                    sent = true;
+                }
+                result = &mut data => {
+                    if let Err(error) = &result {
+                        let stage = crate::timing::current();
+                        Source::TransparentUdp.failure(stage, error.kind());
+                        crate::path_events::udp(stage, error, &self.event_path, Some(self.connection_id));
+                    }
+                    let status = match &result {
+                        Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                            crate::log_timeout("udp",self.peers.client.ip(),&self.target);
+                            "timeout"
+                        }
+                        Err(_) => "error",
+                        Ok(()) => "closed",
+                    };
+                    crate::timing::finish_connection(status, self.peers.client.ip(), &self.policy_target);
+                    break waiting && result.is_err();
+                }
+                _ = sleep_until(deadline), if waiting && sent => {
+                    Source::TransparentUdp.failure("udp-first-reply", io::ErrorKind::TimedOut);
+                    crate::path_events::udp("udp-first-reply", &io::ErrorKind::TimedOut.into(), &self.event_path, Some(self.connection_id));
+                    crate::log_timeout("udp",self.peers.client.ip(),&self.target);
+                    crate::timing::finish_connection("timeout", self.peers.client.ip(), &self.policy_target);
+                    break true;
+                },
+            }
+        };
+        if failure
+            && let Some(quote) = quote
+            && self.errors.lock().expect("UDP error limiter").allow()
+        {
+            let _ = self.peers.unreachable(&quote);
+        }
+    }
+}
+
+async fn transfer(
+    peers: Endpoints,
+    route: &Route,
+    target: &Target,
+    policy_target: &Target,
+    cache: Option<&udp_route::RejectCache>,
+    approved: Option<&[IpAddr]>,
+    open_budget: Duration,
+    budget: Duration,
+    mut packets: mpsc::Receiver<Queued>,
+    first_datagram: FirstDatagram,
+) -> io::Result<()> {
+    let FirstDatagram {
+        packet,
+        sent,
+        answered,
+        retry_initial,
+    } = first_datagram;
+    let replies = peers.reply_socket()?;
+    let (mut flow, candidates) = timeout(
+        open_budget,
+        dns::policy::with_dial_budget(
+            open_budget,
+            udp_route::open(route, target, cache, approved, &packet.bytes),
+        ),
+    )
+    .await??;
+    crate::timing::stage("udp-first-reply");
+    let sent_at = Instant::now();
+    let _ = sent.send(sent_at);
+    let mut got_reply = Some(answered);
+    if let Some((candidates, window)) = candidates.zip(retry_initial) {
+        // Do not poll queued client datagrams until the first QUIC reply selects a peer.
+        let (winner, reply) = flow
+            .first_direct_reply(candidates, &packet.bytes, sent_at + window)
+            .await?;
+        flow = winner;
+        flow.direct_result(Ok(()));
+        replies.send_to(&reply, peers.client).await?;
+        crate::timing::finish_connection("ok", peers.client.ip(), policy_target);
+        crate::timing::stage("udp-transfer");
+        let _ = got_reply
+            .take()
+            .expect("direct fallback reply signal")
+            .send(());
+    }
+    drop(packet);
+    loop {
+        enum Event {
+            Client(Option<Queued>),
+            Remote(io::Result<Vec<u8>>),
+        }
+        let Ok(event) = timeout(UDP_IDLE, async {
+            tokio::select! {
+                packet = packets.recv() => Event::Client(packet),
+                remote = flow.recv() => Event::Remote(remote),
+            }
+        })
+        .await
+        else {
+            return Ok(());
+        };
+        match event {
+            Event::Client(Some(packet)) => timeout(budget, flow.send(&packet.bytes)).await??,
+            Event::Client(None) => return Ok(()),
+            Event::Remote(reply) => {
+                if got_reply.is_some() {
+                    flow.direct_result(reply.as_ref().map(|_| ()).map_err(io::Error::kind));
+                }
+                replies.send_to(&reply?, peers.client).await?;
+                if let Some(signal) = got_reply.take() {
+                    crate::timing::finish_connection("ok", peers.client.ip(), policy_target);
+                    crate::timing::stage("udp-transfer");
+                    let _ = signal.send(());
+                }
+            }
+        }
+    }
+}
+
+impl Ingress {
+    pub(crate) async fn serve(
+        self,
+        runtime: Arc<Runtime>,
+        map: Option<Arc<dns::FakeIp>>,
+        initial_budget: Duration,
+        shared_slots: Arc<crate::admission::FlowSlots>,
+    ) -> io::Result<()> {
+        let mut flows = HashMap::<Endpoints, ActiveFlow>::new();
+        let mut workers = JoinSet::new();
+        let flow_slots = crate::admission::FlowSlots::new(runtime.flow_capacity.udp_per_listener);
+        let mut changes = runtime.generations();
+        let slots = Arc::new(Semaphore::new(BUFFER_BYTES));
+        let lookups = Arc::new(Semaphore::new(MAX_POLICY_LOOKUPS));
+        let lookup_bytes = Arc::new(Semaphore::new(LOOKUP_BUFFER_BYTES));
+        let errors = Arc::new(Mutex::new(ErrorRate {
+            window: Instant::now(),
+            count: 0,
+        }));
+        let mut seq = 0u64;
+        let mut buf = vec![0; 65535];
+        loop {
+            tokio::select! {
+                biased;
+                changed = changes.changed() => {
+                    if changed.is_err() { return Ok(()); }
+                    let snapshot = runtime.snapshot();
+                    flows.retain(|peers, flow| flow.revalidate(&snapshot, *peers));
+                }
+                Some(done) = workers.join_next(), if !workers.is_empty() => {
+                    match done {
+                        Ok((peers, id)) => {
+                            if flows.get(&peers).is_some_and(|flow| flow.id == id) {
+                                flows.remove(&peers);
+                            }
+                        }
+                        Err(error) => {
+                            eprintln!("world UDP flow worker failed: {error}");
+                            flows.retain(|_, flow| !flow.packets.is_closed());
+                        }
+                    }
+                }
+                datagram = self.receive(&mut buf) => {
+                    let (peers, n) = match datagram {
+                        Ok(data) => data,
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::Interrupted | io::ErrorKind::WouldBlock
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(e) if retry_receive_error(&e) => {
+                            if errors.lock().expect("UDP error limiter").allow() {
+                                eprintln!("world UDP ingress receive retry: {:?}", e.kind());
+                            }
+                            tokio::time::sleep(RECEIVE_RETRY_DELAY).await;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let Ok(reservation)=slots.clone().try_acquire_many_owned((n+64) as u32) else {continue};
+                    let mut packet=Queued{bytes:buf[..n].to_vec(),_budget:reservation,lookup_budget:None};
+                    if let Some(flow) = flows.get(&peers) {
+                        if flow.literal_identity_current(&runtime, peers) {
+                            if flow.path.get().is_none() && !packet.reserve_for_lookup(&lookup_bytes) {continue;}
+                            let _ = flow.packets.try_send(packet);
+                            continue;
+                        }
+                        flows.remove(&peers);
+                    }
+                    let Some(flow_permit) = shared_slots.acquire_udp(&flow_slots, peers.client.ip()) else {continue;};
+                    let Ok(target)=super::original_target(peers.destination).inspect_err(|e| unselected_failure("ingress", e)) else {continue;};
+                    let target = match dns::restore(map.as_deref(), target) {
+                        Ok(target) => target,
+                        Err(error) => {
+                            unselected_failure("fake-ip", &error);
+                            reject_initial(peers, &packet.bytes, &errors);
+                            continue;
+                        }
+                    };
+                    let snapshot=runtime.snapshot();
+                    let dns_policy=snapshot.dns();
+                    let (policy_target, shared_candidates) =
+                        match dns::real_candidates(dns_policy.as_deref(), peers.client.ip(), target.clone()) {
+                            Ok(dns::RealLookup::Target(resolved)) => (resolved, Vec::new()),
+                            Ok(dns::RealLookup::Ambiguous(candidates)) => (target.clone(), candidates),
+                            Err(error) => {
+                                unselected_failure("policy", &error);
+                                reject_initial(peers, &packet.bytes, &errors);
+                                continue;
+                            }
+                        };
+                    let Snapshot::Managed { id: profile_id, generation, profile, .. } = snapshot.as_ref() else {
+                        continue;
+                    };
+                    let address = target.ip();
+                    let source = crate::profile::ProcessOrigin::transparent(peers.client.ip());
+                    let path = Arc::new(OnceLock::new());
+                    let desktop = if !shared_candidates.is_empty() {
+                        None
+                    } else {
+                        snapshot.desktop_front(peers.client.ip(), &policy_target, address, true)
+                    };
+                    let decision = if !shared_candidates.is_empty() {
+                        match snapshot.decide_or_resolve_shared(&shared_candidates, address, source) {
+                            Some(decision) => Some(decision),
+                            None => {
+                                let error = io::Error::new(
+                                    io::ErrorKind::InvalidData,
+                                    "ambiguous real DNS target",
+                                );
+                                unselected_failure("policy", &error);
+                                reject_initial(peers, &packet.bytes, &errors);
+                                continue;
+                            }
+                        }
+                    } else {
+                        desktop.or_else(|| snapshot.decide_or_resolve(&policy_target, address, source))
+                    };
+                    let plan = match decision {
+                        Some((route,policy,chain,reason)) => {
+                            let private_peer = if shared_candidates.is_empty() {
+                                snapshot.private_direct_peer(route, &target, &policy_target, source)
+                            } else {
+                                None
+                            };
+                            let _ = path.set(PolicyPath {route:route.clone(), addresses: Vec::new(), private_peer});
+                            RoutePlan::Ready(route.clone(),policy,chain,reason)
+                        }
+                        None => {
+                            let Ok(slot) = lookups.clone().try_acquire_owned() else {
+                                reject_initial(peers, &packet.bytes, &errors);
+                                continue;
+                            };
+                            if !packet.reserve_for_lookup(&lookup_bytes) {continue;}
+                            RoutePlan::Resolve(slot)
+                        }
+                    };
+                    let (approval, approved) = watch::channel(*generation);
+                    seq = seq.wrapping_add(1);
+                    let id = seq;
+                    let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAPACITY);
+                    flows.insert(peers, ActiveFlow {
+                        id, packets: tx, approved: approval, profile_id: profile_id.clone(),
+                        fingerprint: profile.fingerprint(), policy_target: policy_target.clone(), shared_candidates, address, path: path.clone(),
+                    });
+                    let new_flow = NewFlow { peers, target, policy_target, path, generation: *generation, snapshot, approved, changes: changes.clone(), errors: errors.clone(), initial_budget };
+                    let runtime=runtime.clone();
+                    workers.spawn(async move {
+                        let _flow_permit = flow_permit;
+                        new_flow.open(&runtime,packet,rx,plan).await;
+                        (peers,id)
+                    });
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transient_receive_errors_stay_inside_the_udp_listener() {
+        for kind in [
+            io::ErrorKind::Interrupted,
+            io::ErrorKind::WouldBlock,
+            io::ErrorKind::ConnectionAborted,
+            io::ErrorKind::ConnectionRefused,
+            io::ErrorKind::ConnectionReset,
+            io::ErrorKind::NetworkDown,
+            io::ErrorKind::NetworkUnreachable,
+            io::ErrorKind::HostUnreachable,
+            io::ErrorKind::OutOfMemory,
+            io::ErrorKind::InvalidInput,
+            io::ErrorKind::TimedOut,
+            io::ErrorKind::Other,
+        ] {
+            assert!(retry_receive(kind), "{kind:?} should be retried");
+        }
+        for code in [libc::ENOBUFS, libc::ENETRESET, libc::EHOSTDOWN, libc::EPROTO] {
+            assert!(retry_receive_error(&io::Error::from_raw_os_error(code)));
+        }
+        assert!(!retry_receive(io::ErrorKind::PermissionDenied));
+        assert!(!retry_receive(io::ErrorKind::NotConnected));
+    }
+
+    #[test]
+    fn retry_rejects_coalesced_and_truncated_quic_initials() {
+        let mut packet = vec![0xc0, 0, 0, 0, 1, 0, 0, 0, 0x44, 0xa6];
+        packet.resize(1200, 0);
+        assert!(quic_initial(443, &packet));
+        assert_eq!(quic_initial_ends_datagram(&packet), Some(true));
+        packet.push(0xd0);
+        assert_eq!(quic_initial_ends_datagram(&packet), Some(false));
+        packet.truncate(1199);
+        assert_eq!(quic_initial_ends_datagram(&packet), Some(false));
+    }
+    #[test]
+    fn feedback_is_limited_to_full_quic_initials_on_https() {
+        let mut data = [0u8; 1200];
+        data[0] = 0xcc;
+        data[4] = 1;
+        assert!(quic_initial(443, &data));
+        assert!(!quic_initial(444, &data));
+        assert!(!quic_initial(443, &data[..1199]));
+        data[0] = 0xe0;
+        assert!(!quic_initial(443, &data));
+        data[1..5].copy_from_slice(&[0x6b, 0x33, 0x43, 0xcf]);
+        data[0] = 0xd1;
+        assert!(quic_initial(443, &data));
+        data[0] = 0x41;
+        assert!(!quic_initial(443, &data));
+    }
+}

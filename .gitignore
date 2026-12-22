@@ -1,0 +1,21 @@
+# Local development
+/.tmp/
+/.env
+/.env.*
+.venv/
+__pycache__/
+*.py[cod]
+*.log
+*.sqlite*
+*.db
+*.pem
+*.key
+*.p12
+*.elyapp
+*.elyrel
+*.elyupd
+*.img
+.DS_Store
+Thumbs.db
+target/
+world-core.stripped

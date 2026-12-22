@@ -1,0 +1,17 @@
+proxies:
+  - name: Example VLESS
+    type: vless
+    server: example.invalid
+    port: 443
+    uuid: 00000000-0000-4000-8000-000000000001
+    tls: true
+    servername: tls.invalid
+    network: ws
+    ws-opts:
+      path: /connection
+      headers:
+        Host: transport.invalid
+    reality-opts:
+      public-key: example-placeholder
+      short-id: abcd
+    vendor-option: retained-for-core-review

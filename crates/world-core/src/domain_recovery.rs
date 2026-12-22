@@ -1,0 +1,174 @@
+//! Bounded last resort for transparent TCP. A ClientHello can suggest a name,
+//! but never authorizes a new destination or a new synthetic address.
+use crate::diagnostics::Counter;
+use crate::hello::{self, Inspection};
+use crate::runtime::Snapshot;
+use crate::{Ingress, Target, dns};
+use serde::Serialize;
+use std::{io, net::IpAddr, sync::LazyLock, time::Duration};
+use tokio::net::TcpStream;
+use tokio::sync::Semaphore;
+use tokio::time::{Instant, sleep, timeout_at};
+
+#[cfg(test)]
+mod tests;
+
+const INSPECTION_BUDGET: Duration = Duration::from_secs(1);
+const LOOKUP_BUDGET: Duration = Duration::from_secs(3);
+static INSPECTIONS: Semaphore = Semaphore::const_new(256);
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct Counts {
+    busy: Counter,
+    timeout: Counter,
+    unavailable: Counter,
+    fake_restored: Counter,
+    fake_mismatch: Counter,
+    real_verified: Counter,
+    real_mismatch: Counter,
+    lookup_failed: Counter,
+    attribution_changed: Counter,
+}
+pub(crate) static COUNTS: LazyLock<Counts> = LazyLock::new(Default::default);
+
+async fn peek(client: &TcpStream) -> Option<String> {
+    // MSG_PEEK leaves every byte (including any following records) in the
+    // receive queue. A partial record keeps the socket readable, so back off
+    // between observations of the same prefix instead of spinning.
+    let mut bytes = vec![0; 2048];
+    let mut previous = 0;
+    let mut pause = Duration::from_millis(2);
+    loop {
+        let n = client.peek(&mut bytes).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        if n > previous {
+            match hello::inspect(&bytes[..n]) {
+                Inspection::Name(name) => return Some(name),
+                Inspection::Unavailable => return None,
+                Inspection::NeedMore if n == hello::LIMIT => return None,
+                Inspection::NeedMore => {}
+            }
+            previous = n;
+            pause = Duration::from_millis(2);
+            if n == bytes.len() {
+                bytes.resize((n * 2).min(hello::LIMIT), 0);
+                continue;
+            }
+        }
+        sleep(pause).await;
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
+}
+
+async fn candidate(client: &TcpStream, deadline: Instant) -> Option<String> {
+    let Ok(_slot) = INSPECTIONS.try_acquire() else {
+        COUNTS.busy.inc();
+        return None;
+    };
+    let now = Instant::now();
+    if deadline > now {
+        match timeout_at(deadline.min(now + INSPECTION_BUDGET), peek(client)).await {
+            Ok(Some(name)) => return Some(name),
+            Ok(None) => {
+                COUNTS.unavailable.inc();
+                return None;
+            }
+            Err(_) => {}
+        }
+    }
+    COUNTS.timeout.inc();
+    None
+}
+
+pub(super) async fn restore(
+    client: &TcpStream,
+    ingress: Ingress,
+    map: Option<&dns::FakeIp>,
+    target: Target,
+    deadline: Instant,
+) -> io::Result<Target> {
+    let (ip, port) = (target.ip(), target.port());
+    let error = match dns::restore(map, target) {
+        Ok(target) => return Ok(target),
+        Err(error) => error,
+    };
+    // SOCKS clients wait for a successful reply before sending a ClientHello.
+    let (Ingress::Transparent, Some(map), Some(ip)) = (ingress, map, ip) else {
+        return Err(error);
+    };
+    if !map.issued(ip) {
+        return Err(error);
+    }
+    let Some(name) = candidate(client, deadline).await else {
+        return Err(error);
+    };
+    let target = Target::new(&name, port)?;
+    if map.recover(ip, &name).is_err() {
+        COUNTS.fake_mismatch.inc();
+        return Err(error);
+    }
+    COUNTS.fake_restored.inc();
+    Ok(target)
+}
+
+pub(super) async fn verified_name(
+    client: &TcpStream,
+    snapshot: &Snapshot,
+    peer: IpAddr,
+    target: &Target,
+    deadline: Instant,
+) -> Option<Target> {
+    let ip = target.ip()?;
+    let policy = snapshot.dns()?;
+    if !dns::provider_hosts::public_address(ip) {
+        return None;
+    }
+    let name = candidate(client, deadline).await?;
+    // An operator-defined hosts alias may be in a dnsmasq-only zone.
+    if !hello::routable_name(policy.canonical_host(&name))
+        || dns::provider_hosts::check_public_peers(&[ip]).is_err()
+    {
+        COUNTS.unavailable.inc();
+        return None;
+    }
+    let verified = Target::new(&name, target.port()).ok()?;
+    let now = Instant::now();
+    let end = deadline.min(now + LOOKUP_BUDGET);
+    let answers = dns::scope_chain(
+        snapshot.proxy_chain(),
+        dns::policy::with_dial_budget(
+            end.saturating_duration_since(now),
+            policy.route_addresses(&name),
+        ),
+    );
+    let Ok(Ok(answers)) = timeout_at(end, answers).await else {
+        COUNTS.lookup_failed.inc();
+        return None;
+    };
+    // route_addresses already checked every address against connected networks.
+    if !answers.contains(&ip)
+        || !answers
+            .iter()
+            .copied()
+            .all(dns::provider_hosts::public_address)
+    {
+        COUNTS.real_mismatch.inc();
+        return None;
+    }
+
+    // A concurrent DNS reply may have established a different or ambiguous
+    // binding while we waited. Do not cache a client's claim for future flows.
+    match policy.real_candidates(peer, target.clone()) {
+        Ok(dns::RealLookup::Target(current)) if current == *target || current == verified => {
+            COUNTS.real_verified.inc();
+            Some(verified)
+        }
+        _ => {
+            COUNTS.attribution_changed.inc();
+            None
+        }
+    }
+}
