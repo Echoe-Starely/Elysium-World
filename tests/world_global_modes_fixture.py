@@ -7,6 +7,7 @@ Requires Python 3.11+, Linux iproute2, util-linux and OpenSSL.
 Transparent ingress also requires nftables and kernel TPROXY support.
 All peers, targets and credentials are generated for this fixture.
 """
+
 import argparse
 from contextlib import ExitStack, contextmanager
 import hashlib

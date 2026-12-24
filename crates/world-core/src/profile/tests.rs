@@ -385,7 +385,10 @@ fn telegram_rule_fragment_routes_official_addresses_without_widening_other_rules
     let fragment = include_str!(
         "../../../../Documentation/Development/World/20261127-ip-routing/telegram-rules.yaml"
     );
-    let ranges: Vec<_> = fragment.lines().filter_map(|line| line.strip_prefix("- ")).collect();
+    let ranges: Vec<_> = fragment
+        .lines()
+        .filter_map(|line| line.strip_prefix("- "))
+        .collect();
     assert_eq!(ranges.len(), 14);
     let mut doc = sample();
     let mut rules = vec!["DOMAIN,blocked.example,REJECT"];

@@ -1,4 +1,3 @@
-# Local development
 /.tmp/
 /.env
 /.env.*
@@ -19,3 +18,26 @@ __pycache__/
 Thumbs.db
 target/
 world-core.stripped
+.agents/
+.codex/
+AGENTS.md
+AGENT_*.md
+CURRENT_STATE.md
+DEVELOPMENT_LOG.md
+PROJECT_TREE.md
+/tests/VALIDATION_LEDGER.md
+/Documentation/Development/**
+!/Documentation/Development/World/
+!/Documentation/Development/World/20261127-ip-routing/
+!/Documentation/Development/World/20261127-ip-routing/telegram-rules.yaml
+*.har
+*.pcap*
+*.qcow2
+*.elypkg
+*.pfx
+*.env
+*.env.*
+*.local
+*.session
+*.cookies
+cookies.txt

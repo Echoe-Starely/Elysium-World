@@ -1,4 +1,7 @@
 * text=auto eol=lf
+*.rs text eol=lf
+*.py text eol=lf
+*.md text eol=lf
 # Keep upstream bytes intact.
 .cargo/config.toml -text whitespace=cr-at-eol
 THIRD_PARTY_NOTICES.txt -text whitespace=-blank-at-eol

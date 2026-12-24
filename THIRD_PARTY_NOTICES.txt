@@ -1,4 +1,4 @@
-World VLESS / REALITY / Vision protocol dependencies
+Elysium World VLESS / REALITY / Vision protocol dependencies
 
 The Rust protocol libraries are from https://github.com/aimalygin/xray-rust/tree/111e823f06399a72628cd4ba8680ec05d5ff7c4f.
 World links these unmodified libraries into its native executable.
