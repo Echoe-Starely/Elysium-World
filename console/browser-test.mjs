@@ -74,9 +74,13 @@ try {
         }
         case "dashboard": {
           const doc = parse(yaml.get(active.name));
-          const groups = (doc["proxy-groups"] ?? []).map(group => ({
-            name:group.name, type:"Selector", all:(group.proxies || group.use).map(name=>({name})),
-          }));
+          const groups = (doc["proxy-groups"] ?? []).map(group => {
+            const count = group.name === "A节点" ? 63 : group.use ? 4 : (group.proxies || []).length;
+            const names = group.use
+              ? Array.from({length:count}, (_, i) => `${group.name} 节点 ${i + 1}`)
+              : (group.proxies || []);
+            return { name:group.name, type:"Selector", all:names.map(name=>({name})) };
+          });
           return reply({schemaVersion:1,active:true,profile:active.name,revision:active.revision,groups});
         }
         default: return route.fulfill({status:404,json:{}});
@@ -88,6 +92,27 @@ try {
       const overflow = await page.evaluate(()=>document.documentElement.scrollWidth - window.innerWidth);
       assert.ok(overflow <= 1, "overflow "+overflow);
       await page.screenshot({path:join(output,width+"-"+theme+"-"+name+".png"), fullPage:true});
+    };
+    const dashboardLayout = async expected => {
+      await page.waitForFunction(() => {
+        const grid = document.querySelector(".world-native-dashboard");
+        return grid && (grid.dataset.packed === "true" || getComputedStyle(grid).getPropertyValue("--world-group-columns").trim() === "1");
+      });
+      const layout = await page.locator(".world-native-dashboard").evaluate(grid => {
+        const root = grid.getBoundingClientRect();
+        return [...grid.children].map(slot => {
+          const rect = slot.getBoundingClientRect();
+          return {
+            column: slot.dataset.column,
+            top: rect.top - root.top,
+            bottom: rect.bottom - root.top,
+            left: rect.left - root.left,
+            right: rect.right - root.left,
+          };
+        });
+      });
+      assert.equal(layout.length, expected);
+      return layout;
     };
     try {
       await page.goto(url);
@@ -107,6 +132,19 @@ try {
       await text("控制面板").click();
       await text("A节点").waitFor();
       assert.equal(await page.locator(".world-group-slot").count(),6);
+      const single = await dashboardLayout(6);
+      if (width > 1060) {
+        const left = single.filter(row => row.column === "0");
+        const right = single.filter(row => row.column === "1");
+        assert.ok(left.length >= 1 && right.length >= 4, "tall subscription card did not move small groups into the right column");
+        const leftBottom = Math.max(...left.map(row => row.bottom));
+        const rightBottom = Math.max(...right.map(row => row.bottom));
+        assert.ok(Math.abs(leftBottom - rightBottom) <= Math.max(...single.map(row => row.bottom - row.top)) + 1,
+          "masonry columns are visibly unbalanced");
+      } else {
+        assert.ok(single.every(row => row.column === undefined));
+        assert.ok(single.every((row, index) => index === 0 || row.top >= single[index - 1].bottom - 1));
+      }
       await text("订阅").click();
       await text("添加订阅").click();
       await field("订阅名称 2").fill("B");
@@ -124,6 +162,10 @@ try {
       await text("控制面板").click();
       await text("B节点").waitFor();
       assert.equal(await page.locator(".world-group-slot").count(),8);
+      const multiple = await dashboardLayout(8);
+      if (width > 1060) {
+        assert.ok(multiple.some(row => row.column === "0") && multiple.some(row => row.column === "1"));
+      }
       await check("groups");
       await text("订阅").click();
       await text("Elysium-01").click();

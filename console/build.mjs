@@ -38,19 +38,21 @@ try {
   if (baseline !== "f640ff1c3e00e5a726a2c712e88c877f20e6d3f9f1ea8b18609de0a367e242c7") {
     throw Error("The host build does not reproduce the r1284 World module: " + baseline);
   }
-  execFileSync("git", ["apply", "--no-index", "--include=src/pages/WorldPage.vue", join(here, "world-page.patch")], {
+  execFileSync("git", ["apply", "--no-index", join(here, "world-page.patch")], {
     cwd: work, env: { ...process.env, GIT_CEILING_DIRECTORIES: temp }, stdio: "inherit",
   });
   if (!readFileSync(join(work, "src/pages/WorldPage.vue"), "utf8").includes("<WorldPresetEditor ")) throw Error("Preset not linked");
   copyFileSync(join(here, "WorldPresetEditor.vue"), join(work, "src/components/WorldPresetEditor.vue"));
   copyFileSync(join(here, "worldPreset.ts"), join(work, "src/services/worldPreset.ts"));
   copyFileSync(join(here, "worldPreset.test.ts"), join(work, "src/services/worldPreset.test.ts"));
+  copyFileSync(join(here, "worldLayout.ts"), join(work, "src/services/worldLayout.ts"));
+  copyFileSync(join(here, "worldLayout.test.ts"), join(work, "src/services/worldLayout.test.ts"));
   writeFileSync(join(work, "tsconfig.json"), JSON.stringify({
     extends: "../../apps/console/tsconfig.json",
-    include: ["src/pages/WorldPage.vue", "src/services/worldPreset.test.ts", "src/**/*.d.ts"],
+    include: ["src/pages/WorldPage.vue", "src/services/worldPreset.test.ts", "src/services/worldLayout.test.ts", "src/**/*.d.ts"],
   }));
   run("../../node_modules/vue-tsc/bin/vue-tsc.js", "--noEmit");
-  run("../../node_modules/vitest/vitest.mjs", "run", "src/services/worldPreset.test.ts");
+  run("../../node_modules/vitest/vitest.mjs", "run", "src/services/worldPreset.test.ts", "src/services/worldLayout.test.ts");
   run("build-apps.mjs", "world");
   mkdirSync(output, { recursive: true });
   copyFileSync(modulePath, join(output, "elysium-world.js"));

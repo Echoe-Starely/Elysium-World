@@ -1,13 +1,26 @@
+diff --git a/src/pages/WorldPage.vue b/src/pages/WorldPage.vue
+index 8731902..4f3f24d 100644
 --- a/src/pages/WorldPage.vue
 +++ b/src/pages/WorldPage.vue
-@@ -11,4 +11,6 @@
+@@ -10,6 +10,8 @@ import OsGlass from "../components/OsGlass.vue";
+ import PageHeading from "../components/PageHeading.vue";
  import ActionButton from "../components/ActionButton.vue";
  import OsSelect from "../components/OsSelect.vue";
 +import WorldPresetEditor from "../components/WorldPresetEditor.vue";
 +import { buildPreset, newPreset, presetId, presetProblem, readPreset } from "../services/worldPreset";
  import WorldGroupCard from "../components/WorldGroupCard.vue";
  import WorldConnectionDiagnostics from "../components/WorldConnectionDiagnostics.vue";
-@@ -101,4 +103,18 @@
+ import WorldRecentDials from "../components/WorldRecentDials.vue";
+@@ -18,6 +20,7 @@ import { worldGateway as gateway } from "../services/worldGateway";
+ import { GatewayHttpError } from "../services/authGateway";
+ import { providerFailureMessage, providerRefreshErrorMessage, worldErrorMessage, worldGlobalModeIssueMessage } from "../services/worldErrors";
+ import { worldPreconnectDraft } from "../services/worldPreconnectDraft";
++import { packWorldGroups } from "../services/worldLayout";
+ import { interfaceLocale, interfaceTimeZone } from "../services/interfacePreferences";
+ import { formatBytes } from "../services/storageFormat";
+ import { createVisiblePoller } from "../services/visiblePoller";
+@@ -100,6 +103,20 @@ const resetPaths = computed(() => new Map(pathEvents.value
+ const importName = ref("");
  const subscriptionUrl = ref("");
  const editedName = ref("");
 +const otherProfiles = computed(() => profiles.value.filter(item => item.name !== presetId));
@@ -26,21 +39,56 @@
 +watch(() => props.session?.csrfToken, () => { setPreset(newPreset()); editors.delete(presetId); });
  const editors = reactive(new Map<string, { source: WorldConfigSource; draft: string }>());
  const editorLoading = ref(false);
-@@ -214,5 +230,5 @@
+ const editorError = ref("");
+@@ -151,21 +168,20 @@ function packGroups(grid: HTMLElement) {
+   const gap = Number.parseFloat(style.getPropertyValue("--world-group-gap"));
+   const cards = Array.from(grid.children) as HTMLElement[];
+   const heights = cards.map(card => card.getBoundingClientRect().height);
+-  const nextTop = [0, 0];
++  const layout = packWorldGroups(heights, gap);
+   for (const [index, card] of cards.entries()) {
+-    const column = index % 2;
+-    const top = nextTop[column] ?? 0;
+-    card.style.setProperty("--world-group-top", `${top}px`);
+-    nextTop[column] = top + heights[index]! + gap;
++    const placement = layout.placements[index]!;
++    card.style.setProperty("--world-group-top", `${placement.top}px`);
++    card.dataset.column = String(placement.column);
+   }
+-  grid.style.setProperty("--world-groups-height", `${Math.max(0, Math.max(...nextTop) - gap)}px`);
++  grid.style.setProperty("--world-groups-height", `${layout.height}px`);
+   grid.dataset.packed = "true";
+ }
+
+ watch([groupGrid, () => JSON.stringify(dashboard.value?.groups.map(group => group.name))], ([grid], _, onCleanup) => {
+   if (!grid || typeof ResizeObserver === "undefined") return;
+-  // Measure both columns before writing positions. Each keeps its original
+-  // group order while growing and shrinking independently.
++  // Measure all cards before repositioning. Source order stays stable while
++  // each next card fills the currently shorter column.
+   const observer = new ResizeObserver(() => packGroups(grid));
+   delete grid.dataset.packed;
+   for (const card of grid.children) observer.observe(card);
+@@ -213,7 +229,7 @@ async function refresh() {
+     status.value = state.status === "fulfilled" ? state.value : undefined;
      if (sources.status === "fulfilled") {
        profiles.value = sources.value.profiles;
 -      if (!editedProfile.value) editedName.value = profiles.value.find(item => item.active)?.name ?? profiles.value[0]?.name ?? "";
 +      if (editedName.value !== presetId && !editedProfile.value) editedName.value = profiles.value.find(item => item.active)?.name ?? presetId;
      }
      if (state.status === "rejected") throw state.reason;
-@@ -374,5 +390,5 @@
+     if (sources.status === "rejected") throw sources.reason;
+@@ -373,7 +389,7 @@ function newProfileName(fallback: string) {
+   const name = importName.value.trim() || fallback;
    if (!/^[a-z0-9_-][a-z0-9._-]{0,63}$/i.test(name)) {
      error.value = "配置名称支持 1 到 64 个英文字母、数字、点、下划线和短横线。";
 -  } else if (profiles.value.some(profile => profile.name === name)) {
 +  } else if (name === presetId || profiles.value.some(profile => profile.name === name)) {
      error.value = "同名配置已存在，请从配置列表打开编辑，或使用其他名称。";
    } else return name;
-@@ -433,4 +449,9 @@
+ }
+@@ -432,12 +448,30 @@ async function loadEditor(useLatestRevision = false, resetDraft = false) {
+   const name = editedName.value;
    const token = props.session?.csrfToken;
    if (!name || !token || props.preview || !subscriptionsShown.value) return;
 +  if (name === presetId && !presetProfile.value) {
@@ -50,7 +98,8 @@
 +  }
    const request = ++sourceRequest;
    editorLoading.value = true;
-@@ -439,4 +460,17 @@
+   editorError.value = "";
+   try {
      const source = await gateway.source(name, token);
      if (request !== sourceRequest) return;
 +    if (name === presetId) {
@@ -68,7 +117,9 @@
 +    }
      const current = editors.get(name);
      if (!resetDraft && current && current.draft !== sourceText(current.source)) {
-@@ -583,4 +617,49 @@
+       if ((source.kind === "subscription") !== (current.source.kind === "subscription")) {
+@@ -582,6 +616,51 @@ function refreshSummary(receipt: WorldTask["receipt"], subscription: boolean) {
+   return parts.join("。");
  }
 
 +async function savePreset() {
@@ -118,16 +169,16 @@
 +
  async function refreshNodeLists() {
    const source = editor.value?.source;
-@@ -739,8 +818,14 @@
+   if (!editorWritable.value || !source || source.kind === "subscription") return;
+@@ -738,10 +817,16 @@ onBeforeUnmount(() => {
+         <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
          <div class="world-layout world-layout--subscriptions">
            <OsGlass class="card world-subscription-list">
 -            <div class="world-card-title"><div><h2>配置列表</h2><small>{{ profiles.length }} 个配置</small></div>
--              <ActionButton glass :disabled="loading || busy" :action="refresh">刷新</ActionButton></div>
--            <div class="world-source-items">
--              <ActionButton v-for="item in profiles" :key="item.name" plain class="world-tile world-source-item"
 +            <div class="world-card-title"><div><h2>配置列表</h2><small>{{ otherProfiles.length + 1 }} 个配置</small></div>
-+              <ActionButton glass :disabled="loading || busy" :action="refresh">刷新</ActionButton></div>
-+            <div class="world-source-items">
+               <ActionButton glass :disabled="loading || busy" :action="refresh">刷新</ActionButton></div>
+             <div class="world-source-items">
+-              <ActionButton v-for="item in profiles" :key="item.name" plain class="world-tile world-source-item"
 +              <ActionButton plain class="world-tile world-source-item" :aria-pressed="editedName === presetId"
 +                :disabled="busy" :action="() => chooseEditor(presetId)">
 +                <strong>Elysium.yaml</strong>
@@ -137,7 +188,9 @@
 +              <ActionButton v-for="item in otherProfiles" :key="item.name" plain class="world-tile world-source-item"
                  :aria-pressed="item.name === editedName" :aria-label="'编辑 ' + item.name" :disabled="busy"
                  :action="() => chooseEditor(item.name)">
-@@ -751,10 +836,20 @@
+                 <strong>{{ item.name }}</strong>
+@@ -750,12 +835,22 @@ onBeforeUnmount(() => {
+                   {{ item.status === 'pending' ? '待更新' : '更新失败' }}
                  </span>
                </ActionButton>
 -              <p v-if="!profiles.length" class="world-empty">还没有导入配置。</p>
@@ -160,3 +213,17 @@
 +              <p v-if="editedName === presetId" class="world-editor-status">同名配置含有自定义内容，已保留原编辑方式。</p>
                <div class="world-card-title world-source-heading">
                  <div><h2>{{ editedProfile.name }}</h2>
+                   <small>{{ editedProfile.kind === 'subscription' ? '订阅链接' : 'YAML' }} · {{ editedProfile.nodes }} 个内置节点 · {{ editedProfile.groups }} 个策略组</small></div>
+diff --git a/src/styles/world.css b/src/styles/world.css
+index ad35cea..7c9ee99 100644
+--- a/src/styles/world.css
++++ b/src/styles/world.css
+@@ -278,7 +278,7 @@
+     inset-block-start: var(--world-group-top);
+     inset-inline-start: 0;
+   }
+-  .world-native-dashboard[data-packed] > .world-group-slot:nth-child(even) {
++  .world-native-dashboard[data-packed] > .world-group-slot[data-column="1"] {
+     inset-inline-start: auto;
+     inset-inline-end: 0;
+   }
