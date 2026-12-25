@@ -78,12 +78,13 @@ describe("Elysium preset", () => {
       canonical.replace(/^# Elysium World preset v1\n/, ""),
       "\uFEFF" + canonical,
     ]) expect(readPreset(stored)).toEqual(draft);
+    expect(readPreset(canonical.replace("mode: rule\n", "mode: rule\nprofile: { store-selected: false }\n"))).toEqual(draft);
     const quotedPort = buildPreset({
       ...draft,
       landings: [{ ...newLanding(), name: "东京", server: "203.0.113.7", port: "1080" }],
     });
     expect(readPreset(quotedPort.replace("port: 1080", 'port: "1080"'))).toBeDefined();
-    expect(readPreset(buildPreset(draft) + "custom: true\n")).toBeUndefined();
+    expect(readPreset(canonical.replace("      - 源1\n", "      - DIRECT\n"))).toBeUndefined();
     for (const bad of [{port:"1e3"}, {port:"65536"}, {port:"0"}, {server:"999.2.1.3"}, {server:"http://a"}, {username:"a"}, {name:"全部"}]) {
       draft.landings = [{ ...newLanding(), server:"192.0.2.1", port:"80", ...bad }];
       expect(() => buildPreset(draft)).toThrow();

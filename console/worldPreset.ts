@@ -157,29 +157,10 @@ export function buildPreset(draft: Preset): string {
   return marker + stringify(config, { lineWidth: 0 });
 }
 
-function stable(value: unknown): unknown {
-  if (Array.isArray(value)) return value.map(stable);
-  if (value && typeof value === "object") {
-    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right))
-      .map(([key, item]) => [key, stable(item)]));
-  }
-  return value;
-}
-
-function normalizedPresetDocument(value: unknown): unknown {
-  const doc = stable(value) as Record<string, unknown>;
-  if (Array.isArray(doc.proxies)) {
-    return {
-      ...doc,
-      proxies: doc.proxies.map(proxy => {
-      if (!proxy || typeof proxy !== "object" || Array.isArray(proxy)) return proxy;
-      const item = proxy as Record<string, unknown>;
-      return "port" in item ? { ...item, port: String(item.port) } : item;
-      }),
-    };
-  }
-  return doc;
-}
+const isRecord = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === "object" && !Array.isArray(value);
+const sameList = (value: unknown, expected: string[]) =>
+  Array.isArray(value) && value.length === expected.length && value.every((item, i) => item === expected[i]);
 
 // Only edit documents we can round-trip. Never replace a manually authored namesake.
 export function readPreset(source: string): Preset | undefined {
@@ -187,17 +168,59 @@ export function readPreset(source: string): Preset | undefined {
   if (normalized.length > 512 * 1024) return;
   try {
     const doc = parse(normalized, { maxAliasCount: 0 });
-    const subscriptions = doc["proxy-groups"].filter((g: { use?: string[] }) => g.use)
-      .map((g: { use: string[] }) => ({ name: g.use[0], url: doc["proxy-providers"][g.use[0]].url }));
-    const landings = doc.proxies.map((p: Record<string, unknown>) => ({
-      name: p.name, server: p.server, type: p.type, port: String(p.port),
-      username: p.username ?? "", password: p.password ?? "", udp: p.udp,
-    }));
-    const draft = { subscriptions, landings, preconnect: !landings.length || doc["elysium-socks5-preconnect"] };
-    // The device may normalize line endings or trailing whitespace when it
-    // stores a profile, and a YAML round trip can drop the leading comment.
-    // Compare the complete document meaning, never the marker or raw bytes.
-    const expected = parse(buildPreset(draft), { maxAliasCount: 0 });
-    if (JSON.stringify(normalizedPresetDocument(doc)) === JSON.stringify(normalizedPresetDocument(expected))) return draft;
+    if (!isRecord(doc) || doc.mode !== "rule" || !Array.isArray(doc["proxy-groups"])
+      || !Array.isArray(doc.proxies) || !isRecord(doc["proxy-providers"])
+      || !Array.isArray(doc.rules) || !isRecord(doc["rule-providers"]) || !isRecord(doc.dns)) return;
+    const groups = doc["proxy-groups"] as Record<string, unknown>[];
+    if (!groups.every(isRecord)) return;
+    const providers = doc["proxy-providers"];
+    const proxies = doc.proxies;
+    const subscriptionGroups = groups.filter(group => group.use !== undefined);
+    if (!subscriptionGroups.length || subscriptionGroups.length > maxSubscriptions) return;
+    const subscriptions = subscriptionGroups.map(group => {
+      if (!Array.isArray(group.use) || group.use.length !== 1 || typeof group.use[0] !== "string") throw Error();
+      const name = group.use[0];
+      const provider = providers[name];
+      if (!isRecord(provider) || typeof provider.url !== "string" || group.name !== name + "节点") throw Error();
+      return { name, url: provider.url };
+    });
+    if (!sameList(Object.keys(providers).sort(), subscriptions.map(sub => sub.name).sort())) return;
+    const landings = proxies.map(proxy => {
+      if (!isRecord(proxy) || typeof proxy.name !== "string" || typeof proxy.type !== "string"
+        || typeof proxy.server !== "string" || typeof proxy.port !== "number" && typeof proxy.port !== "string"
+        || proxy.udp !== undefined && typeof proxy.udp !== "boolean") throw Error();
+      return {
+        name: proxy.name, server: proxy.server, type: proxy.type as Landing["type"], port: String(proxy.port),
+        username: typeof proxy.username === "string" ? proxy.username : "",
+        password: typeof proxy.password === "string" ? proxy.password : "",
+        udp: proxy.udp === true,
+      };
+    });
+    const names = subscriptions.map((sub, i) => subName(sub, i));
+    const groupNames = [...names.map(name => name + "节点"), "Proxies",
+      ...(landings.length ? ["落地ip"] : []), "全部", ...apps];
+    if (!sameList(groups.map(group => group.name), groupNames)) return;
+    const expectedMembers = new Map<string, string[]>([
+      ...names.map((name, i) => [name + "节点", [name]] as [string, string[]]),
+      ["Proxies", names.map(name => name + "节点")],
+      ...(landings.length ? [["落地ip", landings.map((node, i) => landingName(node, i))]] as [string, string[]][] : []),
+      ["全部", [...(landings.length ? ["Proxies", "落地ip"] : ["Proxies"]), "DIRECT"]],
+      ...apps.map(name => [name, ["全部", ...(landings.length ? ["Proxies", "落地ip"] : ["Proxies"])]] as [string, string[]]),
+    ]);
+    for (const group of groups) {
+      if (group.type !== "select") return;
+      const members = expectedMembers.get(group.name as string)!;
+      if (group.use !== undefined) {
+        if (!sameList(group.use, members)) return;
+      } else if (!sameList(group.proxies, members)) return;
+    }
+    if (doc.rules.length !== 23 || doc.rules.at(-1) !== "MATCH,全部"
+      || Object.keys(doc["rule-providers"]).length !== 8) return;
+    const draft: Preset = {
+      subscriptions,
+      landings,
+      preconnect: !landings.length || doc["elysium-socks5-preconnect"] !== false,
+    };
+    return presetProblem(draft) ? undefined : draft;
   } catch { /* Only return validated, lossless form data. */ }
 }
