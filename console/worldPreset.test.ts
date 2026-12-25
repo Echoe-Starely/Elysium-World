@@ -69,6 +69,12 @@ describe("Elysium preset", () => {
   it("protects an existing custom profile and rejects partial or invalid landings", () => {
     expect(readPreset("rules: []")).toBeUndefined();
     const draft = example();
+    const canonical = buildPreset(draft);
+    for (const stored of [
+      canonical.trimEnd(),
+      canonical.replaceAll("\n", "\r\n"),
+      canonical.replace("mode: rule\n", "mode: rule\n\n"),
+    ]) expect(readPreset(stored)).toEqual(draft);
     expect(readPreset(buildPreset(draft) + "custom: true\n")).toBeUndefined();
     for (const bad of [{port:"1e3"}, {port:"65536"}, {port:"0"}, {server:"999.2.1.3"}, {server:"http://a"}, {username:"a"}, {name:"全部"}]) {
       draft.landings = [{ ...newLanding(), server:"192.0.2.1", port:"80", ...bad }];

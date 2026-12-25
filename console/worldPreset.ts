@@ -157,11 +157,21 @@ export function buildPreset(draft: Preset): string {
   return marker + stringify(config, { lineWidth: 0 });
 }
 
+function stable(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(stable);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(Object.entries(value).sort(([left], [right]) => left.localeCompare(right))
+      .map(([key, item]) => [key, stable(item)]));
+  }
+  return value;
+}
+
 // Only edit documents we can round-trip. Never replace a manually authored namesake.
 export function readPreset(source: string): Preset | undefined {
-  if (!source.startsWith(marker) || source.length > 512 * 1024) return;
+  const normalized = source.replaceAll("\r\n", "\n");
+  if (!normalized.startsWith(marker) || normalized.length > 512 * 1024) return;
   try {
-    const doc = parse(source, { maxAliasCount: 0 });
+    const doc = parse(normalized, { maxAliasCount: 0 });
     const subscriptions = doc["proxy-groups"].filter((g: { use?: string[] }) => g.use)
       .map((g: { use: string[] }) => ({ name: g.use[0], url: doc["proxy-providers"][g.use[0]].url }));
     const landings = doc.proxies.map((p: Record<string, unknown>) => ({
@@ -169,6 +179,9 @@ export function readPreset(source: string): Preset | undefined {
       username: p.username ?? "", password: p.password ?? "", udp: p.udp,
     }));
     const draft = { subscriptions, landings, preconnect: !landings.length || doc["elysium-socks5-preconnect"] };
-    if (buildPreset(draft) === source) return draft;
+    // The device may normalize line endings or trailing whitespace when it
+    // stores a profile. Compare the YAML meaning, never just source bytes.
+    const expected = parse(buildPreset(draft), { maxAliasCount: 0 });
+    if (JSON.stringify(stable(doc)) === JSON.stringify(stable(expected))) return draft;
   } catch { /* Only return validated, lossless form data. */ }
 }
