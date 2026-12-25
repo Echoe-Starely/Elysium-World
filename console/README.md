@@ -19,6 +19,8 @@
 | `worldPreset.test.ts` | 预设生成、脱敏错误和边界用例 |
 | `worldLayout.ts` | 控制面板双栏按卡片实际高度自动放入较矮一栏 |
 | `worldLayout.test.ts` | 单订阅大节点组和动态高度变化的排版回归 |
+| `worldSelection.ts` | 保存预设后恢复仍然有效的策略组与节点选择 |
+| `worldSelection.test.ts` | 节点删除、策略组删除及有效选择恢复的回归 |
 | `world-page.patch` | 针对当前 r1284 World 页面与样式的最小接线差异 |
 | `build.mjs` | 在验证过的主机副本上套用接线并构建单个 World 前端模块 |
 | `browser-test.mjs` | 使用模拟 World 接口的桌面、窄屏、浅深色和交互回归 |

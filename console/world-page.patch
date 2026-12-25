@@ -1,5 +1,5 @@
 diff --git a/src/pages/WorldPage.vue b/src/pages/WorldPage.vue
-index 8731902..4f3f24d 100644
+index 8731902..661c11c 100644
 --- a/src/pages/WorldPage.vue
 +++ b/src/pages/WorldPage.vue
 @@ -10,6 +10,8 @@ import OsGlass from "../components/OsGlass.vue";
@@ -11,15 +11,16 @@ index 8731902..4f3f24d 100644
  import WorldGroupCard from "../components/WorldGroupCard.vue";
  import WorldConnectionDiagnostics from "../components/WorldConnectionDiagnostics.vue";
  import WorldRecentDials from "../components/WorldRecentDials.vue";
-@@ -18,6 +20,7 @@ import { worldGateway as gateway } from "../services/worldGateway";
+@@ -18,6 +20,8 @@ import { worldGateway as gateway } from "../services/worldGateway";
  import { GatewayHttpError } from "../services/authGateway";
  import { providerFailureMessage, providerRefreshErrorMessage, worldErrorMessage, worldGlobalModeIssueMessage } from "../services/worldErrors";
  import { worldPreconnectDraft } from "../services/worldPreconnectDraft";
 +import { packWorldGroups } from "../services/worldLayout";
++import { selectionsToRestore, type SelectionGroup } from "../services/worldSelection";
  import { interfaceLocale, interfaceTimeZone } from "../services/interfacePreferences";
  import { formatBytes } from "../services/storageFormat";
  import { createVisiblePoller } from "../services/visiblePoller";
-@@ -100,6 +103,20 @@ const resetPaths = computed(() => new Map(pathEvents.value
+@@ -100,6 +104,20 @@ const resetPaths = computed(() => new Map(pathEvents.value
  const importName = ref("");
  const subscriptionUrl = ref("");
  const editedName = ref("");
@@ -40,7 +41,7 @@ index 8731902..4f3f24d 100644
  const editors = reactive(new Map<string, { source: WorldConfigSource; draft: string }>());
  const editorLoading = ref(false);
  const editorError = ref("");
-@@ -151,21 +168,20 @@ function packGroups(grid: HTMLElement) {
+@@ -151,21 +169,20 @@ function packGroups(grid: HTMLElement) {
    const gap = Number.parseFloat(style.getPropertyValue("--world-group-gap"));
    const cards = Array.from(grid.children) as HTMLElement[];
    const heights = cards.map(card => card.getBoundingClientRect().height);
@@ -69,7 +70,7 @@ index 8731902..4f3f24d 100644
    const observer = new ResizeObserver(() => packGroups(grid));
    delete grid.dataset.packed;
    for (const card of grid.children) observer.observe(card);
-@@ -213,7 +229,7 @@ async function refresh() {
+@@ -213,7 +230,7 @@ async function refresh() {
      status.value = state.status === "fulfilled" ? state.value : undefined;
      if (sources.status === "fulfilled") {
        profiles.value = sources.value.profiles;
@@ -78,7 +79,7 @@ index 8731902..4f3f24d 100644
      }
      if (state.status === "rejected") throw state.reason;
      if (sources.status === "rejected") throw sources.reason;
-@@ -373,7 +389,7 @@ function newProfileName(fallback: string) {
+@@ -373,7 +390,7 @@ function newProfileName(fallback: string) {
    const name = importName.value.trim() || fallback;
    if (!/^[a-z0-9_-][a-z0-9._-]{0,63}$/i.test(name)) {
      error.value = "配置名称支持 1 到 64 个英文字母、数字、点、下划线和短横线。";
@@ -87,7 +88,7 @@ index 8731902..4f3f24d 100644
      error.value = "同名配置已存在，请从配置列表打开编辑，或使用其他名称。";
    } else return name;
  }
-@@ -432,12 +448,30 @@ async function loadEditor(useLatestRevision = false, resetDraft = false) {
+@@ -432,12 +449,30 @@ async function loadEditor(useLatestRevision = false, resetDraft = false) {
    const name = editedName.value;
    const token = props.session?.csrfToken;
    if (!name || !token || props.preview || !subscriptionsShown.value) return;
@@ -118,7 +119,7 @@ index 8731902..4f3f24d 100644
      const current = editors.get(name);
      if (!resetDraft && current && current.draft !== sourceText(current.source)) {
        if ((source.kind === "subscription") !== (current.source.kind === "subscription")) {
-@@ -582,6 +616,51 @@ function refreshSummary(receipt: WorldTask["receipt"], subscription: boolean) {
+@@ -582,6 +617,75 @@ function refreshSummary(receipt: WorldTask["receipt"], subscription: boolean) {
    return parts.join("。");
  }
 
@@ -129,6 +130,16 @@ index 8731902..4f3f24d 100644
 +    editorError.value = "预设已更改，请重新读取后再编辑。";
 +    return;
 +  }
++  const wasActive = presetProfile.value?.active === true;
++  const sessionToken = props.session?.csrfToken ?? "";
++  let previousSelections: SelectionGroup[] | undefined;
++  if (wasActive) {
++    try {
++      previousSelections = (await gateway.dashboard()).groups;
++    } catch {
++      // Saving still proceeds when the selection snapshot cannot be read.
++    }
++  }
 +  const changed = presetDirty.value || !revision;
 +  if (changed) {
 +    const text = buildPreset(preset.value);
@@ -137,7 +148,6 @@ index 8731902..4f3f24d 100644
 +    const blob = yamlBlob(text);
 +    const problem = yamlProblem(text, blob);
 +    if (problem) { error.value = problem; return; }
-+    const sessionToken = props.session?.csrfToken;
 +    const saved = await writeSource(async token => {
 +      const result = await gateway.validateYaml(blob, token);
 +      if (!result.valid) { error.value = syntaxHint(result); return; }
@@ -165,12 +175,27 @@ index 8731902..4f3f24d 100644
 +      return presetProfile.value?.active ? summary : summary + "。启用配置后可在控制面板选择节点。";
 +    });
 +  if (!updated && changed) error.value = "预设已保存，节点更新未确认。" + error.value;
++  if (wasActive && previousSelections && mounted && running.value && sessionToken === (props.session?.csrfToken ?? "")) {
++    try {
++      const latest = await gateway.dashboard();
++      const restore = selectionsToRestore(previousSelections, latest.groups);
++      if (restore.length) {
++        for (const item of restore) {
++          await gateway.select(item.group, item.member, sessionToken);
++          localSelectionRevision.value++;
++        }
++        await refreshDashboard();
++      }
++    } catch (cause) {
++      if (mounted) error.value = "预设已更新，但原有节点选择未能恢复：" + worldErrorMessage(cause);
++    }
++  }
 +}
 +
  async function refreshNodeLists() {
    const source = editor.value?.source;
    if (!editorWritable.value || !source || source.kind === "subscription") return;
-@@ -738,10 +817,16 @@ onBeforeUnmount(() => {
+@@ -738,10 +842,16 @@ onBeforeUnmount(() => {
          <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
          <div class="world-layout world-layout--subscriptions">
            <OsGlass class="card world-subscription-list">
@@ -189,7 +214,7 @@ index 8731902..4f3f24d 100644
                  :aria-pressed="item.name === editedName" :aria-label="'编辑 ' + item.name" :disabled="busy"
                  :action="() => chooseEditor(item.name)">
                  <strong>{{ item.name }}</strong>
-@@ -750,12 +835,22 @@ onBeforeUnmount(() => {
+@@ -750,12 +860,22 @@ onBeforeUnmount(() => {
                    {{ item.status === 'pending' ? '待更新' : '更新失败' }}
                  </span>
                </ActionButton>

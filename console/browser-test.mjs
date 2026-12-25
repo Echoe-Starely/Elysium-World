@@ -26,6 +26,10 @@ try {
     const profiles = [old];
     const yaml = new Map([[old.name, "mode: rule\nrules: []\n"]]);
     const updates = [];
+    const selections = new Map();
+    const groupMembers = group => group.use
+      ? Array.from({length:group.name === "A节点" ? 63 : 4}, (_, i) => `${group.name} 节点 ${i + 1}`)
+      : (group.proxies || []);
     let failed = false, rejectImport = false;
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", async route => {
@@ -56,6 +60,7 @@ try {
           const next = {name:source,active:profile?.active ?? false,revision,kind:"yaml",groups:doc["proxy-groups"].length,nodes:doc.proxies.length,status:"ready"};
           if (profile) Object.assign(profile,next); else profiles.push(next);
           yaml.set(source,text);
+          selections.clear();
           writeFileSync(join(output,"example-"+revision+".yaml"),text);
           return task({source,revision});
         }
@@ -69,17 +74,25 @@ try {
           }
           assert.equal(data.action,"refreshResources");
           updates.push(data.revision);
+          if (current.active) selections.clear();
           return task({refresh:{sourceChanged:false,providersChecked:Object.keys(parse(yaml.get(data.source))["proxy-providers"]).length,
             providersChanged:!failed,providersFailed:failed?["B"]:[]}});
+        }
+        case "action": {
+          const data=req.postDataJSON();
+          assert.equal(data.action,"select");
+          const doc=parse(yaml.get(active.name));
+          const group=(doc["proxy-groups"] ?? []).find(item=>item.name===data.group);
+          assert.ok(group, `unknown group ${data.group}`);
+          assert.ok(groupMembers(group).includes(data.target), `invalid member ${data.target} for ${data.group}`);
+          selections.set(data.group,data.target);
+          return reply({schemaVersion:1,task:null,receipt:{active:active.name,group:data.group,member:data.target,generation:1}});
         }
         case "dashboard": {
           const doc = parse(yaml.get(active.name));
           const groups = (doc["proxy-groups"] ?? []).map(group => {
-            const count = group.name === "A节点" ? 63 : group.use ? 4 : (group.proxies || []).length;
-            const names = group.use
-              ? Array.from({length:count}, (_, i) => `${group.name} 节点 ${i + 1}`)
-              : (group.proxies || []);
-            return { name:group.name, type:"Selector", all:names.map(name=>({name})) };
+            const names = groupMembers(group);
+            return { name:group.name, type:"Selector", now:selections.get(group.name) ?? names[0], all:names.map(name=>({name})) };
           });
           return reply({schemaVersion:1,active:true,profile:active.name,revision:active.revision,groups});
         }
@@ -88,6 +101,7 @@ try {
     });
     const text = label => page.getByText(label,{exact:true}).filter({visible:true}).first();
     const field = label => page.getByLabel(label,{exact:true});
+    const groupCard = name => page.locator(".world-native-group").filter({has: page.getByRole("heading",{name,exact:true})});
     const check = async name => {
       const overflow = await page.evaluate(()=>document.documentElement.scrollWidth - window.innerWidth);
       assert.ok(overflow <= 1, "overflow "+overflow);
@@ -145,6 +159,12 @@ try {
         assert.ok(single.every(row => row.column === undefined));
         assert.ok(single.every((row, index) => index === 0 || row.top >= single[index - 1].bottom - 1));
       }
+      await groupCard("A节点").locator(".world-member-select").filter({has: page.getByText("A节点 节点 2",{exact:true})}).click();
+      await page.waitForTimeout(120);
+      await groupCard("全部").getByText("DIRECT",{exact:true}).click();
+      await page.waitForTimeout(120);
+      assert.equal(selections.get("A节点"),"A节点 节点 2");
+      assert.equal(selections.get("全部"),"DIRECT");
       await text("订阅").click();
       await text("添加订阅").click();
       await field("订阅名称 2").fill("B");
@@ -162,6 +182,8 @@ try {
       await text("控制面板").click();
       await text("B节点").waitFor();
       assert.equal(await page.locator(".world-group-slot").count(),8);
+      assert.equal(await groupCard("A节点").locator(".world-member-select").filter({has: page.getByText("A节点 节点 2",{exact:true})}).getAttribute("aria-pressed"),"true");
+      assert.equal(await groupCard("全部").locator(".world-member-select").filter({has: page.getByText("DIRECT",{exact:true})}).getAttribute("aria-pressed"),"true");
       const multiple = await dashboardLayout(8);
       if (width > 1060) {
         assert.ok(multiple.some(row => row.column === "0") && multiple.some(row => row.column === "1"));

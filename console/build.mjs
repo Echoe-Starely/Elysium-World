@@ -47,12 +47,18 @@ try {
   copyFileSync(join(here, "worldPreset.test.ts"), join(work, "src/services/worldPreset.test.ts"));
   copyFileSync(join(here, "worldLayout.ts"), join(work, "src/services/worldLayout.ts"));
   copyFileSync(join(here, "worldLayout.test.ts"), join(work, "src/services/worldLayout.test.ts"));
+  copyFileSync(join(here, "worldSelection.ts"), join(work, "src/services/worldSelection.ts"));
+  copyFileSync(join(here, "worldSelection.test.ts"), join(work, "src/services/worldSelection.test.ts"));
   writeFileSync(join(work, "tsconfig.json"), JSON.stringify({
     extends: "../../apps/console/tsconfig.json",
-    include: ["src/pages/WorldPage.vue", "src/services/worldPreset.test.ts", "src/services/worldLayout.test.ts", "src/**/*.d.ts"],
+    include: [
+      "src/pages/WorldPage.vue", "src/services/worldPreset.test.ts",
+      "src/services/worldLayout.test.ts", "src/services/worldSelection.test.ts", "src/**/*.d.ts",
+    ],
   }));
   run("../../node_modules/vue-tsc/bin/vue-tsc.js", "--noEmit");
-  run("../../node_modules/vitest/vitest.mjs", "run", "src/services/worldPreset.test.ts", "src/services/worldLayout.test.ts");
+  run("../../node_modules/vitest/vitest.mjs", "run", "src/services/worldPreset.test.ts",
+    "src/services/worldLayout.test.ts", "src/services/worldSelection.test.ts");
   run("build-apps.mjs", "world");
   mkdirSync(output, { recursive: true });
   copyFileSync(modulePath, join(output, "elysium-world.js"));
