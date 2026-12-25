@@ -110,15 +110,15 @@ const rules = [
   "RULE-SET,China / IP,DIRECT,no-resolve", "GEOIP,CN,DIRECT,no-resolve", "MATCH,全部",
 ];
 
-export function buildPreset(draft: Preset): string {
-  const issue = presetProblem(draft);
-  if (issue) throw new Error(issue);
+function presetConfiguration(draft: Preset, legacy = false) {
   const names = draft.subscriptions.map(subName);
   const providers = Object.fromEntries(draft.subscriptions.map((sub, i) => [names[i], {
     type: "http", url: sub.url.trim(), interval: 86400, proxy: "DIRECT",
-    "health-check": {
-      enable: true, url: "https://www.gstatic.com/generate_204", interval: 300, timeout: 5000, lazy: true,
-    },
+    ...(legacy ? {} : {
+      "health-check": {
+        enable: true, url: "https://www.gstatic.com/generate_204", interval: 300, timeout: 5000, lazy: true,
+      },
+    }),
     path: "./proxy_provider/sub-" + (i + 1) + ".yaml",
     // The core requires unique names even when providers offer identically named nodes.
     ...(names.length > 1 ? { override: { "additional-prefix": "[" + names[i] + "] " } } : {}),
@@ -142,7 +142,8 @@ export function buildPreset(draft: Preset): string {
       select("全部", [...exits, "DIRECT"]), ...apps.map(name => select(name, ["全部", ...exits])),
     ],
     dns: {
-      enable: true, "cache-algorithm": "arc", "prefer-h3": false, "use-hosts": true, "use-system-hosts": true,
+      enable: true,
+      ...(legacy ? {} : { "cache-algorithm": "arc", "prefer-h3": false, "use-hosts": true, "use-system-hosts": true }),
       ipv6: true, "enhanced-mode": "fake-ip", "fake-ip-range": "198.18.0.1/16",
       "default-nameserver": ["223.5.5.5", "119.29.29.29"], nameserver: doh,
       "proxy-server-nameserver": ["223.5.5.5", "119.29.29.29"], "direct-nameserver": [...doh],
@@ -154,7 +155,13 @@ export function buildPreset(draft: Preset): string {
     },
     "rule-providers": resources, rules,
   };
-  return marker + stringify(config, { lineWidth: 0 });
+  return config;
+}
+
+export function buildPreset(draft: Preset): string {
+  const issue = presetProblem(draft);
+  if (issue) throw new Error(issue);
+  return marker + stringify(presetConfiguration(draft), { lineWidth: 0 });
 }
 
 function stable(value: unknown): unknown {
@@ -168,7 +175,7 @@ function stable(value: unknown): unknown {
 
 // Only edit documents we can round-trip. Never replace a manually authored namesake.
 export function readPreset(source: string): Preset | undefined {
-  const normalized = source.replaceAll("\r\n", "\n");
+  const normalized = source.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n").replaceAll("\r", "\n");
   if (!normalized.startsWith(marker) || normalized.length > 512 * 1024) return;
   try {
     const doc = parse(normalized, { maxAliasCount: 0 });
@@ -179,9 +186,12 @@ export function readPreset(source: string): Preset | undefined {
       username: p.username ?? "", password: p.password ?? "", udp: p.udp,
     }));
     const draft = { subscriptions, landings, preconnect: !landings.length || doc["elysium-socks5-preconnect"] };
+    if (presetProblem(draft)) return;
     // The device may normalize line endings or trailing whitespace when it
-    // stores a profile. Compare the YAML meaning, never just source bytes.
-    const expected = parse(buildPreset(draft), { maxAliasCount: 0 });
-    if (JSON.stringify(stable(doc)) === JSON.stringify(stable(expected))) return draft;
+    // stores a profile. Early preset releases also omitted provider health
+    // checks and four DNS defaults, so accept both known generated shapes.
+    const actual = JSON.stringify(stable(doc));
+    if ([false, true].some(legacy =>
+      JSON.stringify(stable(presetConfiguration(draft, legacy))) === actual)) return draft;
   } catch { /* Only return validated, lossless form data. */ }
 }

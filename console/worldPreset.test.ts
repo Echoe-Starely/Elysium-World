@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { parse } from "yaml";
+import { parse, stringify } from "yaml";
 import { buildPreset, newLanding, newPreset, presetProblem, readPreset } from "./worldPreset";
 
 function example(count = 1) {
@@ -80,5 +80,20 @@ describe("Elysium preset", () => {
       draft.landings = [{ ...newLanding(), server:"192.0.2.1", port:"80", ...bad }];
       expect(() => buildPreset(draft)).toThrow();
     }
+  });
+  it("keeps reading presets created before provider health checks and DNS defaults were added", () => {
+    const draft = example();
+    draft.landings = [{ ...newLanding(), name: "东京", server: "203.0.113.7", port: "1080" }];
+    const current = buildPreset(draft);
+    const oldConfig = parse(current);
+    for (const provider of Object.values(oldConfig["proxy-providers"]) as Record<string, unknown>[]) {
+      delete provider["health-check"];
+    }
+    for (const key of ["cache-algorithm", "prefer-h3", "use-hosts", "use-system-hosts"]) delete oldConfig.dns[key];
+    const old = current.slice(0, current.indexOf("\n") + 1) + stringify(oldConfig, { lineWidth: 0 });
+    expect(old).not.toBe(current);
+    expect(readPreset(old)).toEqual(draft);
+    expect(readPreset(old.replaceAll("\n", "\r\n"))).toEqual(draft);
+    expect(readPreset(old.replace("mode: rule\n", "mode: rule\ncustom: true\n"))).toBeUndefined();
   });
 });
