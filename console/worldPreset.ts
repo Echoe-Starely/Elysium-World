@@ -166,25 +166,10 @@ function stable(value: unknown): unknown {
   return value;
 }
 
-function normalizedPresetDocument(value: unknown): unknown {
-  const doc = stable(value) as Record<string, unknown>;
-  if (Array.isArray(doc.proxies)) {
-    return {
-      ...doc,
-      proxies: doc.proxies.map(proxy => {
-      if (!proxy || typeof proxy !== "object" || Array.isArray(proxy)) return proxy;
-      const item = proxy as Record<string, unknown>;
-      return "port" in item ? { ...item, port: String(item.port) } : item;
-      }),
-    };
-  }
-  return doc;
-}
-
 // Only edit documents we can round-trip. Never replace a manually authored namesake.
 export function readPreset(source: string): Preset | undefined {
-  const normalized = source.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  if (normalized.length > 512 * 1024) return;
+  const normalized = source.replaceAll("\r\n", "\n");
+  if (!normalized.startsWith(marker) || normalized.length > 512 * 1024) return;
   try {
     const doc = parse(normalized, { maxAliasCount: 0 });
     const subscriptions = doc["proxy-groups"].filter((g: { use?: string[] }) => g.use)
@@ -195,9 +180,8 @@ export function readPreset(source: string): Preset | undefined {
     }));
     const draft = { subscriptions, landings, preconnect: !landings.length || doc["elysium-socks5-preconnect"] };
     // The device may normalize line endings or trailing whitespace when it
-    // stores a profile, and a YAML round trip can drop the leading comment.
-    // Compare the complete document meaning, never the marker or raw bytes.
+    // stores a profile. Compare the YAML meaning, never just source bytes.
     const expected = parse(buildPreset(draft), { maxAliasCount: 0 });
-    if (JSON.stringify(normalizedPresetDocument(doc)) === JSON.stringify(normalizedPresetDocument(expected))) return draft;
+    if (JSON.stringify(stable(doc)) === JSON.stringify(stable(expected))) return draft;
   } catch { /* Only return validated, lossless form data. */ }
 }
