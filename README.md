@@ -8,10 +8,13 @@ Elysium OS 原生网络应用。支持订阅管理、节点选择、规则分流
 | --- | --- |
 | [world-core](crates/world-core) | 路由决策、代理协议、连接调度和运行时诊断 |
 | [elysium-world](crates/elysium-world) | 订阅解析、配置转换、规则资源和运行时配置 |
+| [console](console) | 控制台预设表单、YAML 生成和 World 页面构建接线 |
 | [fixtures](crates/elysium-world/fixtures) | 使用示例域名的订阅样本 |
 | [tests](tests) | HTTP/3 示例和隔离网络回归 |
 
 两个 Rust 模块各有独立的 `Cargo.lock`。路由核心测试在编译时读取[测试用网段规则](Documentation/Development/World/20261127-ip-routing/telegram-rules.yaml)。
+
+`console/` 的预设界面基于 r1284 控制台宿主构建，详细命令、输入边界和验证方式见[控制台预设说明](console/README.md)。
 
 ## 本地测试
 

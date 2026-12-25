@@ -1,0 +1,165 @@
+import assert from "node:assert/strict";
+import { createRequire } from "node:module";
+import { join, resolve } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import { writeFileSync } from "node:fs";
+
+const host = resolve(process.argv[2]);
+const output = fileURLToPath(new URL("../.tmp/", import.meta.url));
+const fromHost = createRequire(join(host, "package.json"));
+const { chromium } = fromHost("playwright");
+const { parse } = fromHost("yaml");
+const { preview } = await import(pathToFileURL(fromHost.resolve("vite")));
+const { routerFixture } = await import(pathToFileURL(join(host, "tests/router-fixture.mjs")));
+const server = await preview({ root: join(host,"apps/console"), configFile:false,
+  preview:{ host:"127.0.0.1", port:0, strictPort:true } });
+let browser;
+try {
+  browser = await chromium.launch({ headless:true, executablePath:process.env.CHROME_PATH || undefined });
+  const url = "http://127.0.0.1:" + server.httpServer.address().port + "/#ecosystem";
+  for (const width of [1440,390]) for (const theme of ["light","dark"]) {
+    const page = await browser.newPage({viewport:{width,height:width === 390 ? 844 : 960},colorScheme:theme,reducedMotion:"reduce"});
+    page.setDefaultTimeout(5500);
+    const errors = [];
+    const router = routerFixture();
+    const old = { name:"Elysium-01", active:true, kind:"yaml", revision:"7", nodes:2, groups:8, status:"ready" };
+    const profiles = [old];
+    const yaml = new Map([[old.name, "mode: rule\nrules: []\n"]]);
+    const updates = [];
+    let failed = false, rejectImport = false;
+    page.on("pageerror", error => errors.push(error.message));
+    await page.route("**/*", async route => {
+      const req = route.request(), u = new URL(req.url());
+      if (u.hostname !== "127.0.0.1") return route.abort();
+      if (u.pathname === "/assets/elysium-world.js") return route.fulfill({path:join(output,"elysium-world.js"),contentType:"text/javascript"});
+      if (!u.pathname.startsWith("/api/v1/world/")) return router.handle(route);
+      const path = u.pathname.split("/").at(-1);
+      const source = u.searchParams.get("source");
+      const profile = profiles.find(p=>p.name === source);
+      const active = profiles.find(p=>p.active);
+      const reply = json => route.fulfill({json});
+      const task = receipt => reply({schemaVersion:1,task:{id:"1",action:path,profile:"Elysium",state:"succeeded",error:null,receipt}});
+      if (req.method() === "POST") assert.equal(req.headers()["x-elysium-csrf"],router.api["auth/session"].csrfToken);
+      switch (path) {
+        case "status": return reply({...router.api["world/status"],profile:active.name,revision:active.revision});
+        case "sources": return reply({schemaVersion:1,profiles});
+        case "config": return reply({schemaVersion:2,kind:"yaml",source,revision:profile.revision,content:yaml.get(source)});
+        case "validate": return reply({valid:!!parse(req.postData())});
+        case "import": {
+          assert.equal(source,"Elysium");
+          assert.equal(u.searchParams.get("revision"),profile?.revision ?? null);
+          if (rejectImport) return reply({schemaVersion:1,task:{
+            id:"2",action:path,profile:source,state:"failed",error:"world_provider_unavailable",
+          }});
+          const text = req.postData(), doc = parse(text);
+          const revision = String(Number(profile?.revision ?? 0)+1);
+          const next = {name:source,active:profile?.active ?? false,revision,kind:"yaml",groups:doc["proxy-groups"].length,nodes:doc.proxies.length,status:"ready"};
+          if (profile) Object.assign(profile,next); else profiles.push(next);
+          yaml.set(source,text);
+          writeFileSync(join(output,"example-"+revision+".yaml"),text);
+          return task({source,revision});
+        }
+        case "task": {
+          const data=req.postDataJSON();
+          const current=profiles.find(p=>p.name===data.source);
+          assert.equal(data.revision,current.revision);
+          if (data.action === "apply") {
+            for(const p of profiles) p.active=p===current;
+            return task({source:data.source});
+          }
+          assert.equal(data.action,"refreshResources");
+          updates.push(data.revision);
+          return task({refresh:{sourceChanged:false,providersChecked:Object.keys(parse(yaml.get(data.source))["proxy-providers"]).length,
+            providersChanged:!failed,providersFailed:failed?["B"]:[]}});
+        }
+        case "dashboard": {
+          const doc = parse(yaml.get(active.name));
+          const groups = (doc["proxy-groups"] ?? []).map(group => ({
+            name:group.name, type:"Selector", all:(group.proxies || group.use).map(name=>({name})),
+          }));
+          return reply({schemaVersion:1,active:true,profile:active.name,revision:active.revision,groups});
+        }
+        default: return route.fulfill({status:404,json:{}});
+      }
+    });
+    const text = label => page.getByText(label,{exact:true}).filter({visible:true}).first();
+    const field = label => page.getByLabel(label,{exact:true});
+    const check = async name => {
+      const overflow = await page.evaluate(()=>document.documentElement.scrollWidth - window.innerWidth);
+      assert.ok(overflow <= 1, "overflow "+overflow);
+      await page.screenshot({path:join(output,width+"-"+theme+"-"+name+".png"), fullPage:true});
+    };
+    try {
+      await page.goto(url);
+      await text("打开 World").click();
+      await text("订阅").click();
+      await page.locator(".world-yaml-editor").waitFor();
+      await text("Elysium.yaml").click();
+      await page.locator('.world-view .theme-tools button[value="'+theme+'"]').first().click();
+      await field("订阅名称 1").fill("A");
+      await page.keyboard.press("Tab");
+      assert.ok(await field("订阅链接 1").evaluate(el=>el===document.activeElement));
+      await field("订阅链接 1").fill("https://a.example/sub");
+      await check("single");
+      await text("保存并更新节点").click();
+      await text("启用配置").click();
+      await page.locator(".world-preset").getByText("当前使用").waitFor();
+      await text("控制面板").click();
+      await text("A节点").waitFor();
+      assert.equal(await page.locator(".world-group-slot").count(),6);
+      await text("订阅").click();
+      await text("添加订阅").click();
+      await field("订阅名称 2").fill("B");
+      await field("订阅链接 2").fill("https://b.example/sub");
+      await text("添加订阅").click();
+      await field("移除订阅 3").click();
+      await text("添加落地 IP").click();
+      await field("IP 或域名").fill("192.0.2.3");
+      await field("端口").fill("1080");
+      await field("账号").fill("test");
+      await field("密码").fill("example");
+      await check("chain");
+      await text("保存并更新节点").click();
+      await text("更新节点列表").click();
+      await text("控制面板").click();
+      await text("B节点").waitFor();
+      assert.equal(await page.locator(".world-group-slot").count(),8);
+      await check("groups");
+      await text("订阅").click();
+      await text("Elysium-01").click();
+      assert.equal(await page.locator(".world-yaml-editor").inputValue(), yaml.get(old.name));
+      await text("Elysium.yaml").click();
+      assert.equal(await field("密码").inputValue(),"example");
+      failed=true;
+      await text("更新节点列表").click();
+      await page.getByText(/更新失败的列表.*B/).filter({visible:true}).waitFor();
+      assert.deepEqual(updates,["1","2","2","2"]);
+      const previous=yaml.get("Elysium");
+      rejectImport=true;
+      await field("订阅链接 2").fill("https://replacement.example/sub");
+      await text("保存并更新节点").click();
+      await page.getByText(/provider 下载失败/).filter({visible:true}).waitFor();
+      assert.equal(yaml.get("Elysium"),previous);
+      assert.equal(await field("订阅链接 2").inputValue(),"https://replacement.example/sub");
+      await text("还原草稿").click();
+      await text("更新节点列表").waitFor();
+      assert.equal(await field("订阅链接 2").inputValue(),"https://b.example/sub");
+      assert.ok(await page.evaluate(()=>!JSON.stringify(localStorage).includes("https://b.example")));
+      // A previous manual profile named Elysium must never be converted implicitly.
+      await text("Elysium-01").click();
+      yaml.set("Elysium","mode: rule\nrules: []\n");
+      await text("Elysium.yaml").click();
+      await text("同名配置含有自定义内容，已保留原编辑方式。").waitFor();
+      assert.equal(await page.locator(".world-yaml-editor").inputValue(),yaml.get("Elysium"));
+      assert.deepEqual(errors,[]);
+      console.log(width,theme,"PASS");
+    } catch (error) {
+      console.log(errors, (await page.locator("body").innerText()).slice(-500));
+      await check("error");
+      throw error;
+    } finally { await page.close(); }
+  }
+} finally {
+  await browser?.close();
+  server.httpServer.close();
+}
