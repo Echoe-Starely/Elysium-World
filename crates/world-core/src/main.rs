@@ -551,6 +551,13 @@ async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(target_os = "linux")]
     if let [verb, rest @ ..] = args.as_slice() {
+        if verb == "supports" && matches!(rest, [name] if name == "profile-v1") {
+            println!("profile-v1");
+            return Ok(());
+        }
+        if verb == "profile-v1" {
+            return elysium_world::profile_input::run(rest);
+        }
         if verb == "supports" && matches!(rest, [name] if name == "native-prepare-v1") {
             println!("native-prepare-v1");
             return Ok(());

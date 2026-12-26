@@ -64,7 +64,7 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.8 搭配 Elysium OS r1294 及以上版本**时，由 World 处理配置转换、校验前的节点选择迁移和启动配置生成。这些功能可以随应用更新。修改当前落地的名称后，控制面板会跟随新名称，已有订阅和其他策略组的选择会保留。较早的系统仍使用系统自带的配置程序，需先升级系统才能启用独立配置接口。
+**World 1.1.9 需要 Elysium OS r1294 或更高版本。** r1295 已内置此版本。从导入 YAML、校验预设和迁移选线，到生成启动配置、解析订阅和实际转发，都由 World 随包提供的程序处理。系统负责服务监管、防火墙、系统 DNS 接管和网络恢复。更改当前落地名称时，预设会保留仍然有效的其他选线。
 
 World 的星环标志随应用包提供，显示在窗口左上角和运行状态旁。r1291 及以上系统也会在「生态」和应用切换栏显示同一标志。更新会保留订阅、预设和节点配置。
 
@@ -78,6 +78,7 @@ World 的星环标志随应用包提供，显示在窗口左上角和运行状�
 | --- | --- |
 | [world-core](crates/world-core) | 路由决策、代理协议、连接调度和运行时诊断 |
 | [elysium-world](crates/elysium-world) | 订阅解析、配置转换、规则资源和运行时配置 |
+| [api](api) | 应用管理服务、配置读写和任务调度 |
 | [console](console) | 控制台预设表单、YAML 生成和 World 页面构建接线 |
 | [fixtures](crates/elysium-world/fixtures) | 使用示例域名的订阅样本 |
 | [tests](tests) | HTTP/3 示例和隔离网络回归 |
@@ -85,6 +86,22 @@ World 的星环标志随应用包提供，显示在窗口左上角和运行状�
 两个 Rust 模块各有独立的 `Cargo.lock`。路由核心测试在编译时读取[测试用网段规则](Documentation/Development/World/20261127-ip-routing/telegram-rules.yaml)。
 
 独立界面模块使用本仓库的[图标资源](assets)。构建命令和预设测试见[控制台预设说明](console/README.md)。
+
+### 构建应用服务
+
+在 Linux 上准备 Rust、x86-64 musl 工具链和包含 r1294 历史的 Elysium OS 仓库。以下命令从应用仓库根目录执行，只在临时目录里使用固定版本的系统接口和公共库。应用接口的实现取自本仓库的 [api](api) 目录。
+
+~~~sh
+set -eo pipefail
+sdk=$(mktemp -d)
+git -C ../Elysium-OS archive 6838c8afc2dc0889abc7466176d076b8a99c5ebd \
+  Cargo.toml Cargo.lock crates vendor platform/openwrt/profiles \
+  platform/openwrt/package/elysiumd/files packages/contracts | tar -xf - -C "$sdk"
+cp api/* "$sdk/crates/elysiumd/src/"
+(cd "$sdk" && cargo build --locked --release --target x86_64-unknown-linux-musl -p elysiumd --bin world-api)
+~~~
+
+构建只生成应用二进制文件，不会安装或发布。打包时将 `world-api`、界面模块和 `world-core` 一起签名。
 
 ### 本地测试
 
@@ -106,6 +123,7 @@ cargo build --locked --release --target x86_64-unknown-linux-musl \
   --manifest-path crates/world-core/Cargo.toml --bin world-core
 export CORE="$PWD/crates/world-core/target/x86_64-unknown-linux-musl/release/world-core"
 "$CORE" supports native-prepare-v1
+"$CORE" supports profile-v1
 ```
 
 以下测试涉及网络命名空间和透明代理。请使用可丢弃的 Linux 测试环境，以管理员身份运行，准备 Python 3.12、iproute2、util-linux、OpenSSL、nftables 和内核 TPROXY 支持。不要在正在提供服务的路由器上执行。

@@ -5,6 +5,8 @@ pub mod core;
 pub mod geodata;
 #[cfg(target_os = "linux")]
 pub mod native_prepare;
+#[cfg(target_os = "linux")]
+pub mod profile_input;
 pub mod rule_resources;
 #[cfg(test)]
 mod rule_resources_tests;

@@ -28,15 +28,14 @@
 
 ## 构建与测试
 
-World 1.1.7 使用 [Elysium OS r1291](https://github.com/Echoe-Starely/Elysium-OS/tree/r1291) 的界面源码和本仓库的 [assets](../assets)。将两个仓库放在同一目录下，在 Elysium OS 根目录安装依赖并执行以下命令。
+在相邻目录检出 [Elysium OS r1294](https://github.com/Echoe-Starely/Elysium-OS/tree/r1294) 作为构建工具和公共组件来源。在应用仓库根目录执行以下命令。
 
-```sh
-npm ci
-node apps/console/build-apps.mjs world ../Elysium-World/assets
-```
+~~~sh
+(cd ../Elysium-OS && npm ci)
+node console/build-app.mjs ../Elysium-OS
+~~~
 
-输出文件为 `apps/console/dist/assets/elysium-world.js`。两种主题的 PNG 都包含在模块中，签名打包时使用这个文件。
-
+脚本在临时目录中加载本仓库的界面源码和图标，生成 `.tmp/elysium-world.js`，不会修改系统源码。
 ### 复现 r1284 宿主上的预设界面
 
 预设界面复用 Elysium OS 控制台提供的 Vue、Elysium UI System 和会话接口。主机必须与当前 r1284 基线一致。`build.mjs` 会先校验四个主机输入的摘要，并在正常构建中确认未修改的基线 World 模块仍等于 `f640ff1c…`，避免把废弃版本的控制台代码带入 World 更新。
