@@ -5,7 +5,7 @@
 </p>
 
 <p align="center">
-  <code>Elysium OS</code> &nbsp; <code>规则分流</code> &nbsp; <code>链式代理</code>
+  <code>规则分流</code> &nbsp; <code>链式代理</code> &nbsp; <a href="LICENSE"><code>GPL-3.0-or-later</code></a>
 </p>
 
 <p align="center">
@@ -102,6 +102,12 @@ python3 tests/world_domain_recovery_wss.py "$CORE"
 python3 tests/world_global_modes_fixture.py "$CORE" --ingress transparent --check-global-guard
 unshare -n -- python3 tests/world_core_tcp_policy_dns.py --core "$CORE"
 ```
+
+## 许可证
+
+Elysium World 的自有代码采用 [GPL-3.0-or-later](LICENSE)。你可以选择按照自由软件基金会发布的《GNU 通用公共许可证》第 3 版或任何后续版本使用、修改和再分发这些代码。
+
+第三方组件遵循各自的许可证。
 
 ## 第三方组件
 
