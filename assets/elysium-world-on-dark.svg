@@ -1,0 +1,39 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-480 -270 960 540" role="img" aria-labelledby="elysium-world-7-dark-title">
+  <title id="elysium-world-7-dark-title">Elysium World</title>
+  <defs>
+    <linearGradient id="elysium-world-7-dark-ribbon" gradientUnits="userSpaceOnUse" x1="-340" y1="-150" x2="340" y2="140" gradientTransform="rotate(19)">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.28" stop-color="#d5c7ff"/>
+      <stop offset="0.52" stop-color="#f8cfe2"/>
+      <stop offset="0.78" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#b6a0ff"/>
+    </linearGradient>
+    <radialGradient id="elysium-world-7-dark-pearl" cx="34%" cy="26%" r="79%">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset="0.38" stop-color="#fffefd"/>
+      <stop offset="0.65" stop-color="#ffe8f4"/>
+      <stop offset="0.88" stop-color="#dbcfff"/>
+      <stop offset="1" stop-color="#bea8ff"/>
+    </radialGradient>
+    <filter id="elysium-world-7-dark-glow" x="-70%" y="-70%" width="240%" height="240%" color-interpolation-filters="sRGB">
+      <feGaussianBlur stdDeviation="21.8"/>
+    </filter>
+  </defs>
+  <g transform="translate(0 6)">
+    <g fill="url(#elysium-world-7-dark-ribbon)" transform="rotate(-19)">
+      <path d="M-206 -76 C-310 -70 -376 -45 -376 -10 C-376 61 -216 111 0 111 C211 111 376 58 376 -10 C376 -45 302 -71 206 -76 C270 -62 306 -38 296 -10 C282 32 156 61 0 61 C-162 61 -280 32 -296 -10 C-306 -37 -269 -63 -206 -76Z"/>
+    </g>
+    <path fill="url(#elysium-world-7-dark-ribbon)" d="M-154 -102 c5.187 25.08 11.757 32.3 34.58 38 -22.823 5.7 -29.393 12.92 -34.58 38 -5.187 -25.08 -11.757 -32.3 -34.58 -38 22.823 -5.7 29.393 -12.92 34.58 -38Z"/>
+    <path fill="url(#elysium-world-7-dark-ribbon)" d="M139 86 c3.45 16.5 7.82 21.25 23 25 -15.18 3.75 -19.55 8.5 -23 25 -3.45 -16.5 -7.82 -21.25 -23 -25 15.18 -3.75 19.55 -8.5 23 -25Z"/>
+    <path fill="url(#elysium-world-7-dark-ribbon)" d="M-217 -120 c2.38 11.88 5.39 15.3 15.84 18 -10.45 2.7 -13.46 6.12 -15.84 18 -2.38 -11.88 -5.39 -15.3 -15.84 -18 10.45 -2.7 13.46 -6.12 15.84 -18Z"/>
+    <path fill="url(#elysium-world-7-dark-ribbon)" d="M-174 -6 c1.85 9.24 4.19 11.9 12.32 14 -8.13 2.1 -10.47 4.76 -12.32 14 -1.85 -9.24 -4.19 -11.9 -12.32 -14 8.13 -2.1 10.47 -4.76 12.32 -14Z"/>
+    <path fill="url(#elysium-world-7-dark-ribbon)" d="M108 -129 c3.56 17.82 8.08 22.95 23.76 27 -15.68 4.05 -20.2 9.18 -23.76 27 -3.56 -17.82 -8.08 -22.95 -23.76 -27 15.68 -4.05 20.2 -9.18 23.76 -27Z"/>
+    <path fill="url(#elysium-world-7-dark-ribbon)" d="M171 -85 c1.85 9.24 4.19 11.9 12.32 14 -8.13 2.1 -10.47 4.76 -12.32 14 -1.85 -9.24 -4.19 -11.9 -12.32 -14 8.13 -2.1 10.47 -4.76 12.32 -14Z"/>
+    <path fill="url(#elysium-world-7-dark-ribbon)" d="M65 132 c1.98 9.9 4.49 12.75 13.2 15 -8.71 2.25 -11.22 5.1 -13.2 15 -1.98 -9.9 -4.49 -12.75 -13.2 -15 8.71 -2.25 11.22 -5.1 13.2 -15Z"/>
+    <g transform="translate(-17 -56)">
+      <circle r="115.92" fill="#cbbaff" filter="url(#elysium-world-7-dark-glow)" opacity="0.476"/>
+      <circle r="84" fill="#f6ebff"/>
+      <circle r="84" fill="url(#elysium-world-7-dark-pearl)"/>
+    </g>
+  </g>
+</svg>

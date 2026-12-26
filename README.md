@@ -1,3 +1,10 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/elysium-world-on-dark.svg">
+    <img src="assets/elysium-world-on-light.svg" width="158" alt="">
+  </picture>
+</p>
+
 <h1 align="center">Elysium World</h1>
 
 <p align="center">
