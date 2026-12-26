@@ -62,7 +62,9 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 
 ## 安装与更新
 
-Elysium OS r1291 内置 World 1.1.7。单独更新时，在「生态 → Elysium World」中点击「检查更新」。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
+在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
+
+**World 1.1.8 搭配 Elysium OS r1294 及以上版本**时，由 World 处理配置转换、校验前的节点选择迁移和启动配置生成。这些功能可以随应用更新。修改当前落地的名称后，控制面板会跟随新名称，已有订阅和其他策略组的选择会保留。较早的系统仍使用系统自带的配置程序，需先升级系统才能启用独立配置接口。
 
 World 的星环标志随应用包提供，显示在窗口左上角和运行状态旁。r1291 及以上系统也会在「生态」和应用切换栏显示同一标志。更新会保留订阅、预设和节点配置。
 
@@ -90,7 +92,9 @@ World 的星环标志随应用包提供，显示在窗口左上角和运行状�
 
 ```sh
 cargo test --locked --manifest-path crates/elysium-world/Cargo.toml --lib
+cargo test --locked --manifest-path crates/elysium-world/Cargo.toml --test landing_rename
 cargo test --locked --manifest-path crates/world-core/Cargo.toml --bin world-core
+cargo test --locked --manifest-path crates/world-core/Cargo.toml --test native_prepare
 ```
 
 ### 构建 x86-64 核心
@@ -101,6 +105,7 @@ cargo test --locked --manifest-path crates/world-core/Cargo.toml --bin world-cor
 cargo build --locked --release --target x86_64-unknown-linux-musl \
   --manifest-path crates/world-core/Cargo.toml --bin world-core
 export CORE="$PWD/crates/world-core/target/x86_64-unknown-linux-musl/release/world-core"
+"$CORE" supports native-prepare-v1
 ```
 
 以下测试涉及网络命名空间和透明代理。请使用可丢弃的 Linux 测试环境，以管理员身份运行，准备 Python 3.12、iproute2、util-linux、OpenSSL、nftables 和内核 TPROXY 支持。不要在正在提供服务的路由器上执行。
