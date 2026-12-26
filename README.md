@@ -62,7 +62,9 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 
 ## 安装与更新
 
-Elysium OS r1290 已内置 World。单独更新时，在「生态 → Elysium World」中点击「检查更新」。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
+Elysium OS r1291 内置 World 1.1.7。单独更新时，在「生态 → Elysium World」中点击「检查更新」。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
+
+World 的星环标志随应用包提供，显示在窗口左上角和运行状态旁。r1291 及以上系统也会在「生态」和应用切换栏显示同一标志。更新会保留订阅、预设和节点配置。
 
 `elysium-world.elyrel` 是供设备检查更新的签名清单。设备会校验系统版本和签名，单纯提交源码不会触发升级。
 
@@ -80,7 +82,7 @@ Elysium OS r1290 已内置 World。单独更新时，在「生态 → Elysium Wo
 
 两个 Rust 模块各有独立的 `Cargo.lock`。路由核心测试在编译时读取[测试用网段规则](Documentation/Development/World/20261127-ip-routing/telegram-rules.yaml)。
 
-`console/` 的预设界面基于 r1284 控制台宿主构建，详细命令、输入边界和验证方式见[控制台预设说明](console/README.md)。
+独立界面模块使用本仓库的[图标资源](assets)。构建命令和预设测试见[控制台预设说明](console/README.md)。
 
 ### 本地测试
 
