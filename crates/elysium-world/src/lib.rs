@@ -3,6 +3,8 @@ use std::num::{NonZeroU32, NonZeroU64};
 
 pub mod core;
 pub mod geodata;
+#[cfg(target_os = "linux")]
+pub mod native_prepare;
 pub mod rule_resources;
 #[cfg(test)]
 mod rule_resources_tests;

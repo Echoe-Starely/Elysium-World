@@ -8,10 +8,24 @@ pub(super) struct Published {
     anchor: String,
     slot: Slot,
     providers: Value,
+    landings: Value,
     state: Value,
 }
 
 impl Published {
+    pub(super) fn reconcile_landings(
+        &self,
+        id: &str,
+        doc: &Map<String, Value>,
+        choices: &mut BTreeMap<String, String>,
+    ) {
+        if let Some(old) = self.landings.as_array()
+            && let Some(next) = landing::preset(id, doc)
+        {
+            landing::migrate(old, next, choices);
+        }
+    }
+
     pub(super) fn choices(&self, id: &str) -> io::Result<BTreeMap<String, String>> {
         serde_json::from_value(self.state["choices"][id].clone())
             .map_err(|_| bad("invalid committed choices"))
@@ -105,6 +119,11 @@ pub(super) fn published(dir: &Path, assets: &Path, id: &str) -> io::Result<Optio
         family,
         anchor,
         slot,
+        landings: if landing::preset(id, &doc).is_some() {
+            doc.remove("proxies").unwrap()
+        } else {
+            Value::Null
+        },
         providers: doc.remove("proxy-providers").unwrap_or(Value::Null),
         state,
     }))
@@ -183,7 +202,7 @@ impl Slot {
             return Ok(None);
         };
         let path = self.private_dir(assets).join(format!("resource-{key}"));
-        let bytes = read(&path, elysium_world::subscription::MAX_INPUT_BYTES as u64)?;
+        let bytes = read(&path, crate::subscription::MAX_INPUT_BYTES as u64)?;
         if format!("{:x}", Sha256::digest(&bytes)) != *key {
             return Err(bad("damaged carried provider resource"));
         }
@@ -230,7 +249,7 @@ impl Published {
         path.push(format!(".{suffix}.snapshot"));
         let bytes = read(
             Path::new(&path),
-            (elysium_world::subscription::MAX_INPUT_BYTES * 6 + 64 * 1024) as u64,
+            (crate::subscription::MAX_INPUT_BYTES * 6 + 64 * 1024) as u64,
         )?;
         if Sha256::digest(&bytes)[..] != contents {
             return Err(bad("damaged published subscription snapshot"));

@@ -549,6 +549,16 @@ async fn serve_client(
 #[tokio::main]
 async fn main() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
+    #[cfg(target_os = "linux")]
+    if let [verb, rest @ ..] = args.as_slice() {
+        if verb == "supports" && matches!(rest, [name] if name == "native-prepare-v1") {
+            println!("native-prepare-v1");
+            return Ok(());
+        }
+        if verb == "native-prepare-v1" {
+            return elysium_world::native_prepare::run(rest);
+        }
+    }
     if args.first().is_some_and(|s| s == "ctl") {
         return control::cli(&args[1..]).await;
     }
