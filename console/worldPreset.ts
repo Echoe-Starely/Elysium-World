@@ -20,6 +20,8 @@ export interface Preset {
   subscriptions: Subscription[];
   landings: Landing[];
   preconnect: boolean;
+  // Older OS startup scripts also inserted Telegram ranges into source.yaml.
+  hasTelegramRules?: true;
 }
 
 export function newPreset(): Preset {
@@ -109,6 +111,16 @@ const rules = [
   "RULE-SET,pixiv / Domain,pixiv", "RULE-SET,China / Domain,DIRECT", "GEOSITE,cn,DIRECT",
   "RULE-SET,China / IP,DIRECT,no-resolve", "GEOIP,CN,DIRECT,no-resolve", "MATCH,全部",
 ];
+// Exact source_additions block from world_apply_runtime_fix. The other
+// runtime-only IP ranges must never be copied into the editable document.
+const rulesWithTelegram = [
+  ...rules.slice(0, -1),
+  "IP-CIDR,91.105.192.0/23,全部,no-resolve",
+  "IP-CIDR,91.108.56.0/22,全部,no-resolve",
+  "IP-CIDR,185.76.151.0/24,全部,no-resolve",
+  "IP-CIDR6,2a0a:f280::/32,全部,no-resolve",
+  rules[rules.length - 1],
+];
 
 function presetConfiguration(draft: Preset, legacy = false) {
   const names = draft.subscriptions.map(subName);
@@ -153,7 +165,7 @@ function presetConfiguration(draft: Preset, legacy = false) {
       "fake-ip-filter": ["*.lan", "*.local", "*.arpa", "time.*.com", "ntp.*.com", "+.market.xiaomi.com",
         "localhost.ptlogin2.qq.com", "*.msftncsi.com", "www.msftconnecttest.com"],
     },
-    "rule-providers": resources, rules,
+    "rule-providers": resources, rules: draft.hasTelegramRules ? rulesWithTelegram : rules,
   };
   return config;
 }
@@ -185,7 +197,10 @@ export function readPreset(source: string): Preset | undefined {
       name: p.name, server: p.server, type: p.type, port: String(p.port),
       username: p.username ?? "", password: p.password ?? "", udp: p.udp,
     }));
-    const draft = { subscriptions, landings, preconnect: !landings.length || doc["elysium-socks5-preconnect"] };
+    const draft: Preset = { subscriptions, landings, preconnect: !landings.length || doc["elysium-socks5-preconnect"] };
+    // Length selects a candidate only. The full comparison below still checks
+    // every rule, its position and outbound, and all non-form settings.
+    if (doc.rules?.length === rulesWithTelegram.length) draft.hasTelegramRules = true;
     if (presetProblem(draft)) return;
     // The device may normalize line endings or trailing whitespace when it
     // stores a profile. Early preset releases also omitted provider health

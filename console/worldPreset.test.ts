@@ -81,6 +81,39 @@ describe("Elysium preset", () => {
       expect(() => buildPreset(draft)).toThrow();
     }
   });
+  it.each([false, true])("retains the OS startup rules across form edits with UDP %s", udp => {
+    const draft = example();
+    draft.landings = [{ ...newLanding(), name: "东京", server: "203.0.113.7", port: "1080", username: "test", password: " 123 ", udp }];
+    const plain = buildPreset(draft);
+    const stored = plain.replace("  - MATCH,全部", [
+      "  - IP-CIDR,91.105.192.0/23,全部,no-resolve",
+      "  - IP-CIDR,91.108.56.0/22,全部,no-resolve",
+      "  - IP-CIDR,185.76.151.0/24,全部,no-resolve",
+      "  - IP-CIDR6,2a0a:f280::/32,全部,no-resolve",
+      "  - MATCH,全部",
+    ].join("\n")) + "\n";
+    const opened = readPreset(stored)!;
+    expect(opened).toEqual({ ...draft, hasTelegramRules: true });
+    expect(readPreset(stored.replaceAll("\n", "\r\n"))).toEqual(opened);
+    expect(parse(buildPreset(opened))).toEqual(parse(stored));
+    opened.landings[0].udp = !udp;
+    const saved = buildPreset(opened);
+    const expected = parse(stored);
+    expected.proxies[0].udp = !udp;
+    expect(parse(saved)).toEqual(expected);
+    expect(buildPreset(readPreset(saved)!)).toBe(saved);
+    expect(parse(buildPreset(draft)).rules).toHaveLength(23);
+    for (const custom of [
+      stored.replace("91.105.192.0/23,全部", "91.105.192.0/23,DIRECT"),
+      stored.replace("91.108.56.0/22", "192.0.2.0/24"),
+      stored.replace("MATCH,全部", "MATCH,DIRECT"),
+      stored.replace("  - MATCH,全部", "  - DOMAIN,extra.example,DIRECT\n  - MATCH,全部"),
+      stored.replace("  - IP-CIDR,185.76.151.0/24,全部,no-resolve\n", ""),
+      stored.replace("cache-algorithm: arc", "cache-algorithm: lru"),
+      stored.replace(/^#.*\n/, ""),
+      stored + "custom: true\n",
+    ]) expect(readPreset(custom)).toBeUndefined();
+  });
   it("keeps reading presets created before provider health checks and DNS defaults were added", () => {
     const draft = example();
     draft.landings = [{ ...newLanding(), name: "东京", server: "203.0.113.7", port: "1080" }];

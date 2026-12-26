@@ -209,6 +209,46 @@ try {
       await text("更新节点列表").waitFor();
       assert.equal(await field("订阅链接 2").inputValue(),"https://b.example/sub");
       assert.ok(await page.evaluate(()=>!JSON.stringify(localStorage).includes("https://b.example")));
+      // r1288 inserts these four ranges into the saved source at service startup,
+      // without changing its revision. The editor must preserve them after a save.
+      await field("移除订阅 2").click();
+      rejectImport=false;
+      failed=false;
+      await text("保存并更新节点").click();
+      await text("更新节点列表").waitFor();
+      await text("Elysium-01").click();
+      const patched=yaml.get("Elysium").replace("  - MATCH,全部", [
+        "  - IP-CIDR,91.105.192.0/23,全部,no-resolve",
+        "  - IP-CIDR,91.108.56.0/22,全部,no-resolve",
+        "  - IP-CIDR,185.76.151.0/24,全部,no-resolve",
+        "  - IP-CIDR6,2a0a:f280::/32,全部,no-resolve",
+        "  - MATCH,全部",
+      ].join("\n"))+"\n";
+      const expected=parse(patched);
+      assert.equal(expected.rules.length,27);
+      assert.equal(expected["proxy-groups"].length,7);
+      yaml.set("Elysium",patched);
+      await text("Elysium.yaml").click();
+      await text("1 个订阅 · 1 个落地 · 规则分流").waitFor();
+      assert.equal(await field("密码").inputValue(),"example");
+      assert.equal(await page.locator(".world-yaml-editor").count(),0);
+      await text("更新节点列表").click();
+      await text("更新节点列表").waitFor();
+      assert.equal(yaml.get("Elysium"),patched);
+      const udp=page.locator(".preset-fields .os-select").filter({hasText:"UDP 转发"}).locator("button");
+      assert.equal((await udp.innerText()).trim(),"关闭");
+      await check("restored");
+      await udp.press("Enter");
+      await page.getByRole("option",{name:"开启",exact:true}).click();
+      await text("保存并更新节点").click();
+      await text("更新节点列表").waitFor();
+      expected.proxies[0].udp=true;
+      assert.deepEqual(parse(yaml.get("Elysium")),expected);
+      await text("Elysium-01").click();
+      await text("Elysium.yaml").click();
+      await text("1 个订阅 · 1 个落地 · 规则分流").waitFor();
+      assert.equal((await udp.innerText()).trim(),"开启");
+      await check("udp-on");
       // A previous manual profile named Elysium must never be converted implicitly.
       await text("Elysium-01").click();
       yaml.set("Elysium","mode: rule\nrules: []\n");
