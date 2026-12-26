@@ -1,8 +1,67 @@
-# Elysium World
+<h1 align="center">Elysium World</h1>
 
-Elysium OS 原生网络应用。支持订阅管理、节点选择、规则分流和 DNS 解析，在路由器上处理 TCP 和 UDP 流量。
+<p align="center">
+  <strong>把多个订阅分组管理，为不同应用选择网络出口。</strong>
+</p>
 
-## 功能模块
+<p align="center">
+  <code>Elysium OS</code> &nbsp; <code>规则分流</code> &nbsp; <code>链式代理</code>
+</p>
+
+<p align="center">
+  <a href="https://github.com/Echoe-Starely/Elysium-World/releases/latest">下载最新版</a> &nbsp;·&nbsp;
+  <a href="#第一次配置">第一次配置</a> &nbsp;·&nbsp;
+  <a href="#安装与更新">安装与更新</a> &nbsp;·&nbsp;
+  <a href="https://github.com/Echoe-Starely/Elysium-OS">Elysium OS</a>
+</p>
+
+## World 能做什么
+
+Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium-OS) 上的网络应用。打开「订阅」里的 **Elysium.yaml**，就能用表单添加订阅和落地节点。World 根据填写的内容自动生成并校验 YAML，再刷新节点列表。
+
+例如，添加「日常」和「备用」两个订阅后，控制面板会出现「日常节点」和「备用节点」两组。平时在 `Proxies` 里选「日常节点」，线路不稳定时切换到「备用节点」，无需重新填写订阅链接。
+
+| 功能 | 使用方式 |
+| --- | --- |
+| 多订阅管理 | 同一份预设支持 1 到 16 个订阅。给每个链接取名，分别在控制面板中选择节点。 |
+| 规则分流 | AI、YouTube 和 pixiv 默认跟随「全部」，也可以在各自的策略组里单独选择线路。 |
+| 链式代理 | 通过前置节点连接 HTTP 或 SOCKS5 落地节点。支持多个出口、落地预连接和 SOCKS5 的 UDP 转发。 |
+| 自定义配置 | 可以导入自己的 YAML，保留原有配置并在配置列表里切换。 |
+| 运行诊断 | 在路由器上处理 DNS、TCP 和 UDP 流量，通过控制面板、规则和日志查看线路选择。 |
+
+## 第一次配置
+
+1. 在「生态」中打开 **Elysium World**，进入「订阅」，选择左侧固定的 **Elysium.yaml**。
+2. 在「节点订阅」里填写名称和订阅链接。需要第二组节点时，点击「添加订阅」。
+3. 点击「保存并更新节点」。如果这份配置还未启用，再点击「启用配置」。
+4. 打开「控制面板」，为各订阅选择节点，在「Proxies」选择要使用的组。之后可回到「订阅」点击「更新节点列表」。
+
+### 需要固定出口时
+
+在「链式代理」里点击「添加落地 IP」，选择 HTTP 或 SOCKS5，填写地址、端口及所需的账号和密码。保存后，按下面的顺序选择线路。
+
+| 策略组 | 选择 |
+| --- | --- |
+| `Proxies` | 负责连接落地节点的前置线路 |
+| `落地ip` | 最终对外访问的出口 |
+| `全部` 或某个应用 | 选择 `落地ip`，让对应流量使用这条链路 |
+
+<details>
+<summary>为什么有时会看到 YAML 编辑器？</summary>
+
+预设表单管理的是 World 能识别并完整还原的配置。对于同名但包含未知自定义规则的配置，World 会保留 YAML 编辑方式，避免保存表单时丢失规则。已有的 `Elysium-01` 与固定预设相互独立。详见[预设识别与兼容说明](console/README.md)。
+
+</details>
+
+## 安装与更新
+
+Elysium OS r1290 已内置 World。单独更新时，在「生态 → Elysium World」中点击「检查更新」。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
+
+`elysium-world.elyrel` 是供设备检查更新的签名清单。设备会校验系统版本和签名，单纯提交源码不会触发升级。
+
+**反馈问题时，请隐去订阅链接、节点地址和登录信息。**
+
+## 源码与测试
 
 | 目录 | 用途 |
 | --- | --- |
@@ -16,7 +75,7 @@ Elysium OS 原生网络应用。支持订阅管理、节点选择、规则分流
 
 `console/` 的预设界面基于 r1284 控制台宿主构建，详细命令、输入边界和验证方式见[控制台预设说明](console/README.md)。
 
-## 本地测试
+### 本地测试
 
 在仓库根目录执行。使用支持 Rust 2024 的 Linux 工具链，准备 C 编译器和 Cargo。首次构建需要获取锁定的 crates 和 Git 依赖，缓存完整后可加 `--offline`。
 
@@ -25,7 +84,7 @@ cargo test --locked --manifest-path crates/elysium-world/Cargo.toml --lib
 cargo test --locked --manifest-path crates/world-core/Cargo.toml --bin world-core
 ```
 
-## 构建 x86-64 核心
+### 构建 x86-64 核心
 
 准备好 `x86_64-unknown-linux-musl` 目标和兼容的链接工具链后运行以下命令。
 
@@ -43,10 +102,6 @@ python3 tests/world_domain_recovery_wss.py "$CORE"
 python3 tests/world_global_modes_fixture.py "$CORE" --ingress transparent --check-global-guard
 unshare -n -- python3 tests/world_core_tcp_policy_dns.py --core "$CORE"
 ```
-
-## 设备更新
-
-在支持应用更新的系统中，打开「生态 → Elysium World → 检查更新」。设备从 [GitHub Releases](https://github.com/Echoe-Starely/Elysium-World/releases) 读取 `elysium-world.elyrel` 和 `elysium-world.elyapp`。只有系统版本匹配且签名校验通过的正式发布才可安装。提交源码不会触发设备升级。
 
 ## 第三方组件
 
