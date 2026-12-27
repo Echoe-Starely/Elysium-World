@@ -75,6 +75,46 @@ pub(super) fn read_policy(path: &Path, id: &str) -> io::Result<Option<Value>> {
     Ok(Some(saved))
 }
 
+// At the first restart the host can add sniffing defaults and IP rules to
+// both rendered files between candidate validation and service startup. The
+// committed source still names the old, running profile until trial commit.
+fn committed_projection(
+    dir: &Path,
+    assets: &Path,
+    config: &Path,
+    active_source: Option<&str>,
+) -> io::Result<Option<String>> {
+    let runtime = read(config, DOCUMENT_LIMIT)?;
+    let raw = source_key(serde_json::from_slice(&runtime)?)?;
+    let exact = reference(&assets.join(raw))?;
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    let Some(source) = active_source.map(Path::new) else {
+        return Ok(None);
+    };
+    if source != dir.join("source.yaml") && source != dir.join("source.next.yaml") {
+        return Ok(None);
+    }
+    let bytes = match read(source, crate::profile_input::MAX_INPUT_BYTES as u64) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let Ok(original) = crate::profile_input::render_document(&bytes, "rule") else {
+        return Ok(None);
+    };
+    // The host may amend routing defaults, never the selector graph or
+    // provider credentials. Never scan old policies for a similar name.
+    let current: Value = serde_json::from_slice(&runtime)?;
+    for key in ["proxies", "proxy-groups", "proxy-providers"] {
+        if original.get(key) != current.get(key) {
+            return Ok(None);
+        }
+    }
+    reference(&assets.join(source_key(original)?))
+}
+
 pub(super) fn published(dir: &Path, assets: &Path, id: &str) -> io::Result<Option<Published>> {
     let Some(base) = dir.parent().and_then(Path::parent) else {
         return Ok(None);
@@ -85,21 +125,25 @@ pub(super) fn published(dir: &Path, assets: &Path, id: &str) -> io::Result<Optio
         Err(e) => return Err(e),
     };
     let index: Value = serde_json::from_slice(&state)?;
-    let config = index["profiles"]
+    let Some(profile) = index["profiles"]
         .as_array()
         .into_iter()
         .flatten()
         .find(|p| p["id"] == id)
-        .and_then(|p| p["configFile"].as_str())
-        .map(Path::new);
-    let Some(config) = config else {
+    else {
+        return Ok(None);
+    };
+    let Some(config) = profile["configFile"].as_str().map(Path::new) else {
         return Ok(None);
     };
     if config.parent() != Some(dir) {
         return Err(bad("committed config outside profile"));
     }
-    let raw = source_key(serde_json::from_slice(&read(config, 16 << 20)?)?)?;
-    let Some(projected) = reference(&assets.join(raw))? else {
+    // An inactive profile can have edits that have never been activated.
+    let source = profile["sourceFile"]
+        .as_str()
+        .filter(|_| index["active"] == id);
+    let Some(projected) = committed_projection(dir, assets, config, source)? else {
         return Ok(None);
     };
     let bytes = read(
@@ -468,6 +512,77 @@ pub(super) fn has_cached_inputs(saved: Option<&Value>, profile: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn first_restart_recovers_manual_choices_after_host_rewrites_both_configs() {
+        let root = std::env::temp_dir().join(format!("world-first-save-{}", std::process::id()));
+        let dir = root.join("profiles/Elysium");
+        fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let assets = dir.join(".native-assets");
+        let source = dir.join("source.yaml");
+        let current = dir.join("native-runtime.json");
+        let next = dir.join("native-runtime.next.json");
+        let preset = |exit: &str| {
+            json!({
+                "mode":"rule",
+                "proxies":[{"type":"socks5","server":"example.invalid","name":exit,"dialer-proxy":"Proxies"}],
+                "proxy-groups":[
+                    {"name":"Front","type":"select","proxies":["REJECT","DIRECT"]},
+                    {"name":"Proxies","type":"select","proxies":["Front"]},
+                    {"name":"落地ip","type":"select","proxies":[exit]},
+                    {"name":"全部","type":"select","proxies":["Proxies","落地ip","DIRECT"]}
+                ],
+                "rules":["MATCH,全部"]
+            })
+        };
+        let write =
+            |path: &Path, doc: &Value| fs::write(path, serde_json::to_vec(doc).unwrap()).unwrap();
+        let boot = |path: &Path, step| -> Value {
+            prepare(&dir, path, &root, step).unwrap();
+            serde_json::from_slice(&fs::read(root.join("boot.json")).unwrap()).unwrap()
+        };
+        write(&source, &preset("Old"));
+        write(&current, &preset("Old"));
+        let initial = boot(&current, Preparation::Cached);
+        let old_policy = Path::new(initial["policy_state_file"].as_str().unwrap());
+        let choices = json!({"Front":"DIRECT","全部":"DIRECT","GLOBAL":"DIRECT","落地ip":"Old"});
+        write(
+            old_policy,
+            &json!({"active":"Elysium","choices":{"Elysium":choices}}),
+        );
+        let original = fs::read(old_policy).unwrap();
+        let index = root.join("state.json");
+        let profile = json!({"id":"Elysium","configFile":current,"sourceFile":source});
+        write(&index, &json!({"active":"Elysium","profiles":[profile]}));
+        write(&next, &preset("New"));
+        let trial = boot(&next, Preparation::Candidate);
+        assert_eq!(trial["initial_selections"]["Front"], "DIRECT");
+
+        // At service start the host adjusts both runtime files. The original
+        // YAML and committed index are untouched until the new core is ready.
+        for (path, exit) in [(&current, "Old"), (&next, "New")] {
+            let mut runtime = preset(exit);
+            runtime["find-process-mode"] = json!("off");
+            runtime["profile"] = json!({"store-selected":true});
+            runtime["sniffer"] = json!({"enable":true});
+            runtime["rules"] = json!(["IP-CIDR,192.0.2.0/24,全部,no-resolve", "MATCH,全部"]);
+            write(path, &runtime);
+        }
+        let actual = boot(&next, Preparation::Cached);
+        assert_eq!(actual["initial_selections"], trial["initial_selections"]);
+        assert_eq!(actual["initial_selections"]["落地ip"], "New");
+        assert_eq!(fs::read(old_policy).unwrap(), original);
+        assert_ne!(actual["policy_state_file"], initial["policy_state_file"]);
+
+        // An unrelated or inactive source must not supply a policy by name.
+        write(&index, &json!({"active":"other","profiles":[profile]}));
+        assert!(published(&dir, &assets, "Elysium").unwrap().is_none());
+        write(&index, &json!({"active":"Elysium","profiles":[profile]}));
+        write(&current, &preset("Unrelated"));
+        assert!(published(&dir, &assets, "Elysium").unwrap().is_none());
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn first_use_of_inactive_r1230_profile_keeps_exact_or_unique_matching_snapshot() {

@@ -94,11 +94,18 @@ pub(super) fn refresh_providers(
     let rendered=next_runtime_config(dir, profile);
     let outcome=(||{
         render_with_origin(runtime, Path::new(&profile.source_file), &rendered, &profile.mode, profile.subscription_url(None).is_some())?;
-        let mut prepare=Command::new("/usr/sbin/elysium-world-native");
-        prepare.env_clear().arg("prepare").arg(dir).arg(&rendered).arg(&temp);
-        let prepared=crate::package_command::capture(&mut prepare,256*1024,Duration::from_secs(30),true).map_err(|_|io::Error::other("World subscription preparation interrupted"))?;
+        // A newly saved inactive preset may never have staged its rule files.
+        // Use the matching app core and publish only validated resources.
+        let core = "/usr/lib/elysium/world/world-core";
+        let mut prepare = Command::new(core);
+        prepare.env_clear().args(["native-prepare-v1", "prepare-refresh"])
+            .arg(dir).arg(&rendered).arg(&temp);
+        let prepared = crate::package_command::capture_observed(
+            &mut prepare, 256 * 1024, Duration::from_secs(100), true,
+            |_| if allowed() { Ok(()) } else { Err(refused("World refresh authorization expired")) },
+        ).map_err(|_| io::Error::other("World subscription preparation interrupted"))?;
         if !prepared.status.success(){return Ok(json!({"providerErrors":{},"refreshError":"preparation","providersChanged":false}))}
-        let mut cmd=Command::new("/usr/lib/elysium/world/world-core");
+        let mut cmd=Command::new(core);
         cmd.env_clear().arg("refresh-providers-offline").arg(temp.join("boot.json"));
         let output=crate::package_command::capture_observed(&mut cmd,256*1024,Duration::from_secs(45),false,|_|{
             if allowed(){Ok(())}else{Err(refused("World refresh authorization expired"))}
@@ -117,6 +124,15 @@ pub(super) fn refresh_providers(
             let entry = state.profiles.iter_mut()
                 .find(|p| p.id == profile.id && p.revision == profile.revision && p.config_file == profile.config_file)
                 .ok_or_else(|| refused("World profile changed during refresh"))?;
+            let mut commit = Command::new(core);
+            commit.env_clear().args(["native-prepare-v1", "commit-seeds"]).arg(dir).arg(&temp);
+            let committed = crate::package_command::capture(
+                &mut commit, 256 * 1024, Duration::from_secs(15), true,
+            ).map_err(|_| io::Error::other("World rule cache publication interrupted"))?;
+            if !committed.status.success() {
+                return Err(io::Error::other("World rule cache publication failed"));
+            }
+            if !allowed() { return Err(refused("World refresh authorization expired")); }
             // This is the last accepted provider snapshot for this profile.
             // Keeping its rendered source also covers profiles never activated.
             fs::File::open(&rendered)?.sync_all()?;

@@ -228,7 +228,14 @@ fn create_private_directory(path: &Path) -> io::Result<()> {
     }
     Ok(())
 }
-fn prepare(directory: &Path, config: &Path, out: &Path, candidate: bool) -> io::Result<()> {
+#[derive(Clone, Copy, PartialEq)]
+enum Preparation {
+    Cached,
+    Candidate,
+    Refresh,
+}
+
+fn prepare(directory: &Path, config: &Path, out: &Path, step: Preparation) -> io::Result<()> {
     let dir = directory.canonicalize()?;
     let out = out.canonicalize()?;
     if config.canonicalize()?.parent() != Some(dir.as_path()) {
@@ -240,7 +247,7 @@ fn prepare(directory: &Path, config: &Path, out: &Path, candidate: bool) -> io::
     let mut seeds = resource_cache::Seeds {
         assets: &assets,
         out: &out,
-        candidate,
+        candidate: step != Preparation::Cached,
         pending: Vec::new(),
     };
     let mut source: Value = serde_json::from_slice(&read(config, 16 * 1024 * 1024)?)
@@ -434,7 +441,10 @@ fn prepare(directory: &Path, config: &Path, out: &Path, candidate: bool) -> io::
     let cached = policy::has_cached_inputs(saved.as_ref(), &profile);
     let mut caches = BTreeMap::new();
     for (name, p) in source["proxy-providers"].as_object().into_iter().flatten() {
-        if p["type"] == "http" && !cached {
+        // An inactive refresh needs the static rules to validate its profile.
+        // The refresh worker itself fetches the nodes and records per-list
+        // failures. Do not also fetch them here as bootstrap inputs.
+        if p["type"] == "http" && !cached && step != Preparation::Refresh {
             let path = match slot.seed(&assets, name)? {
                 Some(path) => path,
                 None => {
@@ -450,7 +460,7 @@ fn prepare(directory: &Path, config: &Path, out: &Path, candidate: bool) -> io::
     let settings = json!({"listen":"127.0.0.1:17890","control_socket":"/tmp/elysium-world-control/world.sock","active":id,
         "reserve_r1224_fakeip_range":true,"profiles":{(id):profile},"policy_state_file":state_path,"initial_mode":mode,"initial_selections":choices,
         "global_policy":"GLOBAL","landing_preconnect":preconnect,"initial_provider_paths":caches});
-    if candidate {
+    if step != Preparation::Cached {
         private_write(
             &out.join("pending-seeds.json"),
             &serde_json::to_vec(&seeds.pending)?,
@@ -462,15 +472,14 @@ fn prepare(directory: &Path, config: &Path, out: &Path, candidate: bool) -> io::
 /// The same preparation contract is used by the signed app and the legacy OS helper.
 pub fn run(args: &[std::ffi::OsString]) -> io::Result<()> {
     match args {
-        [cmd, dir, config, out]
-            if cmd == "prepare" || cmd == "prepare-check" || cmd == "prepare-candidate" =>
-        {
-            prepare(
-                Path::new(dir),
-                Path::new(config),
-                Path::new(out),
-                cmd == "prepare-candidate",
-            )
+        [cmd, dir, config, out] => {
+            let step = match cmd.to_str() {
+                Some("prepare" | "prepare-check") => Preparation::Cached,
+                Some("prepare-candidate") => Preparation::Candidate,
+                Some("prepare-refresh") => Preparation::Refresh,
+                _ => return Err(bad("invalid preparation command")),
+            };
+            prepare(Path::new(dir), Path::new(config), Path::new(out), step)
         }
         [cmd, dir, out] if cmd == "commit-seeds" => {
             resource_cache::commit(Path::new(dir), Path::new(out))
@@ -545,7 +554,8 @@ mod tests {
             for (i, file, enabled) in [(1, &other, !initially_on), (2, &current, initially_on), (3, &current, initially_on)] {
                 let out = temp.join(format!("run-{i}"));
                 fs::create_dir(&out).unwrap();
-                prepare(&dir, file, &out, i < 3).unwrap();
+                let step = if i < 3 { Preparation::Candidate } else { Preparation::Cached };
+                prepare(&dir, file, &out, step).unwrap();
                 let boot: Value = serde_json::from_slice(&fs::read(out.join("boot.json")).unwrap()).unwrap();
                 assert_eq!(boot["initial_selections"]["Front"], "Japan 02");
                 assert_eq!(boot["policy_state_file"], json!(state));
@@ -560,7 +570,7 @@ mod tests {
             fs::write(&other, serde_json::to_vec(&changed).unwrap()).unwrap();
             let out = temp.join("changed-provider");
             fs::create_dir(&out).unwrap();
-            prepare(&dir, &other, &out, false).unwrap();
+            prepare(&dir, &other, &out, Preparation::Cached).unwrap();
             let boot: Value = serde_json::from_slice(&fs::read(out.join("boot.json")).unwrap()).unwrap();
             assert_ne!(boot["policy_state_file"], json!(state));
             assert!(boot["initial_provider_paths"]["WD"].is_string());
@@ -588,7 +598,7 @@ mod tests {
         let project = |file: &Path, number: u8| {
             let out = temp.join(format!("test-{number}"));
             fs::create_dir(&out).unwrap();
-            prepare(&dir, file, &out, false).unwrap();
+            prepare(&dir, file, &out, Preparation::Cached).unwrap();
             serde_json::from_slice::<Value>(&fs::read(out.join("boot.json")).unwrap()).unwrap()
         };
         let prior = project(&a, 1);

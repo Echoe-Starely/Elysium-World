@@ -116,6 +116,16 @@ export const worldGateway = {
     if (revision !== undefined) query.set("revision", revision);
     return request("import?" + query, isWorldTask, { method: "POST", headers: upload(token), body: file });
   },
+  savePreset: (source: string, file: Blob, token: string, revision?: string) => {
+    const query = new URLSearchParams({ source });
+    if (revision !== undefined) query.set("revision", revision);
+    query.set("refresh", "1");
+    // Let a small submission finish even if the tab closes during upload.
+    // Larger files must use the normal upload path (keepalive has a byte quota).
+    return request("import?" + query, isWorldTask, {
+      method: "POST", headers: upload(token), body: file, keepalive: file.size <= 60 * 1024,
+    });
+  },
   validateYaml: (file: Blob, token: string, signal?: AbortSignal) => request(
     "validate",
     isWorldYamlValidation,

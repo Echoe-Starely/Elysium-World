@@ -16,7 +16,7 @@ export function providerRefreshErrorMessage(code: string): string {
     core_unavailable: "内核未能完成刷新",
     preparation: "未能准备更新后的节点列表",
   };
-  return (Object.hasOwn(reasons, code) ? reasons[code] : "节点列表更新未完成") + "，原配置继续使用";
+  return (Object.hasOwn(reasons, code) ? reasons[code] : "节点列表更新未完成") + "，请重试更新节点列表";
 }
 
 export function worldGlobalModeIssueMessage(error: unknown): string {

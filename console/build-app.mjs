@@ -14,7 +14,7 @@ try {
   copyFileSync(join(base, "build-apps.mjs"), join(work, "build-apps.mjs"));
   cpSync(join(base, "src"), join(work, "src"), { recursive: true });
   cpSync(join(app, "console/src"), join(work, "src"), { recursive: true });
-  for (const name of ["worldPreset", "worldLayout", "worldSelection"]) {
+  for (const name of ["worldPreset", "worldLayout"]) {
     copyFileSync(join(app, "console", name + ".ts"), join(work, "src/services", name + ".ts"));
   }
   copyFileSync(join(app, "console/WorldPresetEditor.vue"), join(work, "src/components/WorldPresetEditor.vue"));

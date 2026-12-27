@@ -527,13 +527,50 @@ pub fn world_import(
     id: &str,
     b: &[u8],
     expected: Option<u64>,
+    refresh: bool,
     allowed: impl Fn() -> bool,
 ) -> io::Result<Value> {
     let _guard = write_guard()?;
     if !allowed() {
         return Err(refused("World import authorization expired"));
     }
-    import_profile_at(&root()?, id, b, expected, None, allowed, &NativeCore)
+    let root = root()?;
+    if refresh {
+        save_preset_at(&root, id, b, expected, allowed, &NativeCore)
+    } else {
+        import_profile_at(&root, id, b, expected, None, allowed, &NativeCore)
+    }
+}
+
+// The writer guard and task admission cover both phases. The native core
+// migrates the committed choices when switching profiles and refreshing nodes.
+fn save_preset_at(
+    root: &Path,
+    id: &str,
+    bytes: &[u8],
+    expected: Option<u64>,
+    allowed: impl Fn() -> bool,
+    runtime: &impl ProfileRuntime,
+) -> io::Result<Value> {
+    let mut receipt = import_profile_at(root, id, bytes, expected, None, &allowed, runtime)?;
+    // The new revision is already durable. A later refresh failure must not
+    // report a failed save or make a retry submit an obsolete revision.
+    let update = || -> io::Result<Value> {
+        let state = read_state_at(&root.join("state.json"))?;
+        let profile = state.profiles.iter().find(|p| {
+            p.id == id && receipt["revision"] == p.revision.to_string()
+        }).ok_or_else(|| refused("World profile changed"))?;
+        let names = subscription::remote_providers(&receipt["summary"]);
+        provider_receipt(
+            &root.join("profiles").join(id), profile, state.active.as_deref() == Some(id),
+            &names, &allowed, runtime,
+        )
+    };
+    receipt["refresh"] = update().unwrap_or_else(|_| json!({
+        "sourceChanged":false,"providersChecked":0,"providersFailed":[],
+        "providersChanged":false,"refreshError":"core_unavailable"
+    }));
+    Ok(receipt)
 }
 
 pub fn world_save_subscription(
@@ -1747,6 +1784,40 @@ mod import_tests {
             *runtime.calls.borrow(),
             ["inspect", "render", "restart"]
         );
+    }
+
+    #[test]
+    fn preset_saves_then_refreshes_the_committed_revision_once() {
+        for (case, active) in [("preset-inactive", false), ("preset-active", true)] {
+            let runtime = Fixture::new(case, None);
+            if active { runtime.seed_active(); }
+            let id = if active { "main" } else { "Elysium" };
+            let receipt = save_preset_at(&runtime.root, id, OLD, active.then_some(7), || true, &runtime).unwrap();
+            assert_eq!(receipt["revision"], if active { "8" } else { "1" });
+            assert_eq!(receipt["refresh"]["providersChecked"], 2);
+            assert_eq!(receipt["refresh"]["providersFailed"], json!(["regional"]));
+            assert_eq!(receipt["refresh"]["providerErrors"]["regional"], "http_403");
+            let refresh = if active { "refresh-active" } else { "refresh-inactive" };
+            assert_eq!(*runtime.calls.borrow(), ["inspect", "render", refresh]);
+            let state = runtime.state();
+            assert_eq!(state.active.as_deref(), active.then_some(id));
+            assert_eq!(fs::read(&state.profiles[0].source_file).unwrap(), OLD);
+            assert!(save_preset_at(&runtime.root, id, OLD, None, || true, &runtime).is_err());
+            assert_eq!(runtime.calls.borrow().len(), 3);
+        }
+    }
+
+    #[test]
+    fn preset_does_not_refresh_failed_saves_or_roll_back_on_refresh_failure() {
+        let runtime = Fixture::new("preset-failure", Some("refresh-inactive"));
+        let save = |data| save_preset_at(&runtime.root, "Elysium", data, None, || true, &runtime);
+        assert!(save(b"broken").is_err());
+        assert_eq!(*runtime.calls.borrow(), ["inspect"]);
+        let result = save(OLD).unwrap();
+        assert_eq!(result["refresh"]["refreshError"], "core_unavailable");
+        assert_eq!(result["revision"], "1");
+        assert_eq!(runtime.state().profiles[0].revision, 1);
+        assert_eq!(*runtime.calls.borrow(), ["inspect", "inspect", "render", "refresh-inactive"]);
     }
 
     #[test]

@@ -22,7 +22,6 @@ import { GatewayHttpError } from "../services/authGateway";
 import { providerFailureMessage, providerRefreshErrorMessage, worldErrorMessage, worldGlobalModeIssueMessage } from "../services/worldErrors";
 import { worldPreconnectDraft } from "../services/worldPreconnectDraft";
 import { packWorldGroups } from "../services/worldLayout";
-import { selectionsToRestore, type SelectionGroup } from "../services/worldSelection";
 import { interfaceLocale, interfaceTimeZone } from "../services/interfacePreferences";
 import { formatBytes } from "../services/storageFormat";
 import { createVisiblePoller } from "../services/visiblePoller";
@@ -496,6 +495,13 @@ async function loadEditor(useLatestRevision = false, resetDraft = false) {
   }
 }
 
+// The tab may have reopened while the router was still processing the save.
+// Read the committed revision when it changes, without discarding local edits.
+watch(() => presetProfile.value?.revision, revision => {
+  if (subscriptionsShown.value && editedName.value === presetId && revision !== presetRevision.value
+      && !busy.value && !presetDirty.value && !manualPreset.value) void loadEditor();
+});
+
 watch([editedName, subscriptionsShown, () => props.session?.csrfToken], ([name], [previous]) => {
   sourceRequest += 1;
   editorLoading.value = false;
@@ -621,71 +627,52 @@ function refreshSummary(receipt: WorldTask["receipt"], subscription: boolean) {
 
 async function savePreset() {
   if (!editorWritable.value || manualPreset.value || presetProblem(preset.value)) return;
-  let revision = presetRevision.value;
+  const revision = presetRevision.value;
   if (revision !== presetProfile.value?.revision) {
     editorError.value = "预设已更改，请重新读取后再编辑。";
     return;
   }
-  const wasActive = presetProfile.value?.active === true;
-  const sessionToken = props.session?.csrfToken ?? "";
-  let previousSelections: SelectionGroup[] | undefined;
-  if (wasActive) {
-    try {
-      previousSelections = (await gateway.dashboard()).groups;
-    } catch {
-      // Saving still proceeds when the selection snapshot cannot be read.
-    }
+  const sessionToken = props.session?.csrfToken;
+  const summary = (receipt?: WorldTask["receipt"]) => {
+    const info = receipt?.refresh;
+    if (!isWorldSubscriptionRefresh(info)) return "未收到节点更新结果，请检查节点列表。";
+    const message = refreshSummary(receipt, false);
+    if (info.providersFailed.length || info.refreshError) return message;
+    return presetProfile.value?.active ? message : message + "。启用配置后可在控制面板选择节点。";
+  };
+  if (!presetDirty.value && revision) {
+    await writeSource(async token => {
+      const response = await gateway.refreshSource(presetId, revision, "yaml", token);
+      if (mounted && response.task) notice.value = "World 正在后台更新节点，可以关闭页面。";
+      return response;
+    }, "正在提交更新请求…", summary);
+    return;
   }
-  const changed = presetDirty.value || !revision;
-  if (changed) {
-    const text = buildPreset(preset.value);
-    const normalized = readPreset(text);
-    if (!normalized) { error.value = "无法完整回读预设，请检查订阅和落地信息。"; return; }
-    const blob = yamlBlob(text);
-    const problem = yamlProblem(text, blob);
-    if (problem) { error.value = problem; return; }
-    const saved = await writeSource(async token => {
-      const result = await gateway.validateYaml(blob, token);
-      if (!result.valid) { error.value = syntaxHint(result); return; }
-      if (!mounted || token !== props.session?.csrfToken) return;
-      return gateway.importFile(presetId, blob, token, revision);
-    }, "正在检查并保存预设…", receipt => {
-      revision = receipt?.source === presetId && typeof receipt.revision === "string" ? receipt.revision : undefined;
-      return "预设已保存";
-    });
-    if (!saved || !mounted || sessionToken !== props.session?.csrfToken) return;
-    if (!revision) {
-      editorError.value = "预设已保存，未收到版本号。请重新读取后更新节点。";
-      return;
-    }
-    setPreset(normalized, revision);
-    if (!running.value) selectedProfile.value = presetId;
+
+  const text = buildPreset(preset.value);
+  const normalized = readPreset(text);
+  if (!normalized) { error.value = "无法完整回读预设，请检查订阅和落地信息。"; return; }
+  const blob = yamlBlob(text);
+  const problem = yamlProblem(text, blob);
+  if (problem) { error.value = problem; return; }
+  // Submit the complete operation before polling. No follow-up write depends
+  // on the page, its dashboard snapshot or the lifetime of this component.
+  let savedRevision: string | undefined;
+  const saved = await writeSource(async token => {
+    const response = await gateway.savePreset(presetId, blob, token, revision);
+    if (mounted && response.task) notice.value = "World 正在后台保存预设并更新节点，可以关闭页面。";
+    return response;
+  }, "正在提交预设…", receipt => {
+    if (receipt?.source === presetId && typeof receipt.revision === "string") savedRevision = receipt.revision;
+    return "预设已保存。" + summary(receipt);
+  });
+  if (!saved || !mounted || sessionToken !== props.session?.csrfToken) return;
+  if (!savedRevision) {
+    editorError.value = "预设已保存，未收到版本号。请重新读取后再编辑。";
+    return;
   }
-  const version = revision;
-  if (!version) return;
-  const updated = await writeSource(token => gateway.refreshSource(presetId, version, "yaml", token),
-    "正在更新节点列表…", receipt => {
-      const info = receipt?.refresh;
-      const summary = refreshSummary(receipt, false);
-      if (!isWorldSubscriptionRefresh(info) || info.providersFailed.length || info.refreshError) return summary;
-      return presetProfile.value?.active ? summary : summary + "。启用配置后可在控制面板选择节点。";
-    });
-  if (!updated && changed) error.value = "预设已保存，节点更新未确认。" + error.value;
-  if (wasActive && previousSelections && mounted && running.value && sessionToken === (props.session?.csrfToken ?? "")) {
-    try {
-      const latest = await gateway.dashboard();
-      const restore = selectionsToRestore(previousSelections, latest.groups);
-      if (restore.length) {
-        for (const item of restore) {
-          await gateway.select(item.group, item.member, sessionToken);
-          localSelectionRevision.value++;
-        }
-        await refreshDashboard();
-      }
-    } catch (cause) {
-      if (mounted) error.value = "预设已更新，但原有节点选择未能恢复：" + worldErrorMessage(cause);
-    }
-  }
+  setPreset(normalized, savedRevision);
+  if (!running.value) selectedProfile.value = presetId;
 }
 
 async function refreshNodeLists() {

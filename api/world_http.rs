@@ -128,6 +128,7 @@ enum Work {
         source: String,
         bytes: Vec<u8>,
         expected: Option<u64>,
+        refresh: bool,
     },
 }
 impl Work {
@@ -186,7 +187,13 @@ pub(super) fn handles(path: &str) -> bool {
     )
 }
 
-fn source_upload_query(params: &str) -> Option<(&str, Option<u64>)> {
+fn source_upload_query(params: &str) -> Option<(&str, Option<u64>, bool)> {
+    // Only the preset form opts into remote refresh. A manual YAML upload
+    // (including a custom profile called Elysium) keeps its local semantics.
+    let (params, refresh) = match params.strip_suffix("&refresh=1") {
+        Some(rest) => (rest, true),
+        None => (params, false),
+    };
     let params = params.strip_prefix("source=")?;
     let (source, expected) = match params.split_once("&revision=") {
         Some((source, revision)) => {
@@ -198,7 +205,7 @@ fn source_upload_query(params: &str) -> Option<(&str, Option<u64>)> {
         }
         None => (params, None),
     };
-    source_id(source).then_some((source, expected))
+    (source_id(source) && (!refresh || source == "Elysium")).then_some((source, expected, refresh))
 }
 
 fn query(input: Option<&str>) -> Option<(String, usize, usize, String, String)> {
@@ -711,8 +718,9 @@ fn execute(work: Work, allowed: impl Fn() -> bool) -> Result<serde_json::Value, 
             source,
             bytes,
             expected,
+            refresh,
         } => {
-            return world_import(&source, &bytes, expected, allowed).map_err(|error| {
+            return world_import(&source, &bytes, expected, refresh, allowed).map_err(|error| {
                 if let Some(code) = crate::system_update_install::world_transition_error(&error) {
                     return code;
                 }
@@ -1179,7 +1187,7 @@ pub(super) fn upload(
     let Some((_, params)) = request.path.split_once('?') else {
         return fail(400, "world_source_required");
     };
-    let Some((id, expected)) = source_upload_query(params) else {
+    let Some((id, expected, refresh)) = source_upload_query(params) else {
         return fail(400, "invalid_world_source");
     };
     let Some(length) = length.filter(|n| *n > 0 && *n <= 8 * 1024 * 1024) else {
@@ -1213,6 +1221,7 @@ pub(super) fn upload(
             source: id.to_owned(),
             bytes,
             expected,
+            refresh,
         },
         request,
         authentication,
@@ -1391,12 +1400,22 @@ mod tests {
 
     #[test]
     fn editor_upload_query_requires_one_current_revision() {
-        assert_eq!(source_upload_query("source=home"), Some(("home", None)));
+        assert_eq!(source_upload_query("source=home"), Some(("home", None, false)));
         assert_eq!(
             source_upload_query("source=home&revision=12"),
-            Some(("home", Some(12)))
+            Some(("home", Some(12), false))
+        );
+        assert_eq!(source_upload_query("source=Elysium"), Some(("Elysium", None, false)));
+        assert_eq!(source_upload_query("source=Elysium&refresh=1"), Some(("Elysium", None, true)));
+        assert_eq!(
+            source_upload_query("source=Elysium&revision=12&refresh=1"),
+            Some(("Elysium", Some(12), true))
         );
         for query in [
+            "source=home&refresh=1",
+            "source=Elysium&refresh=1&refresh=1",
+            "source=Elysium&revision=01&refresh=1",
+            "source=Elysium&refresh=2",
             "source=home&revision=0",
             "source=home&revision=01",
             "source=home&revision=12&revision=13",

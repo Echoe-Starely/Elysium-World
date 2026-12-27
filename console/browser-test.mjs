@@ -25,12 +25,12 @@ try {
     const old = { name:"Elysium-01", active:true, kind:"yaml", revision:"7", nodes:2, groups:8, status:"ready" };
     const profiles = [old];
     const yaml = new Map([[old.name, "mode: rule\nrules: []\n"]]);
-    const updates = [];
+    const updates = [], writes = [];
     const selections = new Map();
     const groupMembers = group => group.use
       ? Array.from({length:group.name === "A节点" ? 63 : 4}, (_, i) => `${group.name} 节点 ${i + 1}`)
       : (group.proxies || []);
-    let failed = false, rejectImport = false;
+    let failed = false, rejectImport = false, pendingReceipt;
     page.on("pageerror", error => errors.push(error.message));
     await page.route("**/*", async route => {
       const req = route.request(), u = new URL(req.url());
@@ -38,6 +38,7 @@ try {
       if (u.pathname === "/assets/elysium-world.js") return route.fulfill({path:join(output,"elysium-world.js"),contentType:"text/javascript"});
       if (!u.pathname.startsWith("/api/v1/world/")) return router.handle(route);
       const path = u.pathname.split("/").at(-1);
+      if (req.method() === "POST" && path !== "config") writes.push(path);
       const source = u.searchParams.get("source");
       const profile = profiles.find(p=>p.name === source);
       const active = profiles.find(p=>p.active);
@@ -51,6 +52,7 @@ try {
         case "validate": return reply({valid:!!parse(req.postData())});
         case "import": {
           assert.equal(source,"Elysium");
+          assert.equal(u.searchParams.get("refresh"), "1");
           assert.equal(u.searchParams.get("revision"),profile?.revision ?? null);
           if (rejectImport) return reply({schemaVersion:1,task:{
             id:"2",action:path,profile:source,state:"failed",error:"world_provider_unavailable",
@@ -60,11 +62,22 @@ try {
           const next = {name:source,active:profile?.active ?? false,revision,kind:"yaml",groups:doc["proxy-groups"].length,nodes:doc.proxies.length,status:"ready"};
           if (profile) Object.assign(profile,next); else profiles.push(next);
           yaml.set(source,text);
-          selections.clear();
+          updates.push(revision);
           writeFileSync(join(output,"example-"+revision+".yaml"),text);
-          return task({source,revision});
+          pendingReceipt = {source,revision,refresh:{sourceChanged:true,
+            providersChecked:Object.keys(doc["proxy-providers"]).length,
+            providersChanged:!failed,providersFailed:failed?["B"]:[]}};
+          return reply({schemaVersion:1,task:{
+            id:"1",action:"import",profile:source,state:"accepted",error:null,
+          }});
         }
         case "task": {
+          if (req.method() === "GET") {
+            assert.ok(pendingReceipt);
+            const receipt = pendingReceipt;
+            pendingReceipt = undefined;
+            return task(receipt);
+          }
           const data=req.postDataJSON();
           const current=profiles.find(p=>p.name===data.source);
           assert.equal(data.revision,current.revision);
@@ -74,7 +87,6 @@ try {
           }
           assert.equal(data.action,"refreshResources");
           updates.push(data.revision);
-          if (current.active) selections.clear();
           return task({refresh:{sourceChanged:false,providersChecked:Object.keys(parse(yaml.get(data.source))["proxy-providers"]).length,
             providersChanged:!failed,providersFailed:failed?["B"]:[]}});
         }
@@ -140,7 +152,12 @@ try {
       assert.ok(await field("订阅链接 1").evaluate(el=>el===document.activeElement));
       await field("订阅链接 1").fill("https://a.example/sub");
       await check("single");
+      writes.length = 0;
       await text("保存并更新节点").click();
+      await page.getByText(/World 正在后台保存预设并更新节点/).filter({visible:true}).waitFor();
+      await check("saving");
+      await text("更新节点列表").waitFor();
+      assert.deepEqual(writes, ["import"]);
       await text("启用配置").click();
       await page.locator(".world-preset").getByText("当前使用").waitFor();
       await text("控制面板").click();
@@ -177,10 +194,17 @@ try {
       await field("账号").fill("test");
       await field("密码").fill("example");
       await check("chain");
+      failed = true;
+      writes.length = 0;
       await text("保存并更新节点").click();
+      await page.getByText(/预设已保存.*更新失败的列表.*B/).filter({visible:true}).waitFor();
+      failed = false;
+      await text("更新节点列表").waitFor();
+      assert.deepEqual(writes, ["import"]);
       await text("更新节点列表").click();
       await text("控制面板").click();
       await text("B节点").waitFor();
+      assert.deepEqual(writes, ["import", "task"]);
       assert.equal(await page.locator(".world-group-slot").count(),8);
       assert.equal(await groupCard("A节点").locator(".world-member-select").filter({has: page.getByText("A节点 节点 2",{exact:true})}).getAttribute("aria-pressed"),"true");
       assert.equal(await groupCard("全部").locator(".world-member-select").filter({has: page.getByText("DIRECT",{exact:true})}).getAttribute("aria-pressed"),"true");
