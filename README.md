@@ -70,7 +70,9 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.10 需要 Elysium OS r1294 或更高版本。** r1295 内置 World 1.1.9，可直接在「生态」中升级。World 负责校验预设、刷新订阅、恢复选线和转发流量。系统负责服务监管、防火墙、系统 DNS 接管和网络恢复。
+**World 1.1.11 需要 Elysium OS r1294 或更高版本。** r1295 内置 World 1.1.9，可直接在「生态」中升级。World 负责校验预设、刷新订阅、恢复选线和转发流量。系统负责服务监管、防火墙、系统 DNS 接管和网络恢复。
+
+主页暂时读不到状态时，开关保留上次确认的位置并暂停操作。连续 3 次查询失败后，页面会提示当前显示的是上次确认的状态。连接恢复后，提示会自动消失。只有确认 World 已关闭，开关才会变灰。
 
 World 的星环标志随应用包提供，显示在窗口左上角和运行状态旁。r1291 及以上系统也会在「生态」和应用切换栏显示同一标志。更新会保留订阅、预设和节点配置。
 

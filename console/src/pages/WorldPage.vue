@@ -88,8 +88,18 @@ const modeFeedback = computed(() => {
   return issue ? "全局模式未能恢复，当前使用规则模式。" + issue : "";
 });
 const refreshError = ref("");
+const statusFailures = ref(0);
+const statusAuthError = ref("");
+const failureLimit = 3;
+const statusWarning = computed(() => {
+  if (statusAuthError.value) return statusAuthError.value;
+  if (statusFailures.value < failureLimit) return "";
+  return status.value
+    ? "连续 3 次未能获取 World 状态。当前显示上次确认的状态，正在自动重试。"
+    : "暂时无法获取 World 状态。请检查连接，页面会自动重试。";
+});
 const notice = ref("");
-const feedback = computed(() => error.value || refreshError.value || notice.value);
+const feedback = computed(() => statusWarning.value || error.value || refreshError.value || notice.value);
 const ruleFilter = ref("");
 const logFilter = ref("");
 const logSources = [
@@ -118,7 +128,15 @@ function setPreset(draft: ReturnType<typeof newPreset>, revision?: string) {
   presetRevision.value = revision;
   manualPreset.value = false;
 }
-watch(() => props.session?.csrfToken, () => { setPreset(newPreset()); editors.delete(presetId); });
+watch(() => props.session?.csrfToken, () => {
+  setPreset(newPreset());
+  editors.delete(presetId);
+  status.value = undefined;
+  dashboard.value = undefined;
+  statusFailures.value = 0;
+  statusAuthError.value = "";
+  resumePolling();
+});
 const editors = reactive(new Map<string, { source: WorldConfigSource; draft: string }>());
 const editorLoading = ref(false);
 const editorError = ref("");
@@ -132,7 +150,7 @@ let mounted = true;
 
 const canWrite = computed(() => !props.preview
   && !!props.session?.csrfToken && props.session.capabilities.includes("network.write")
-  && !!status.value && !status.value.safeMode);
+  && !!status.value && !status.value.safeMode && !statusAuthError.value);
 const canSelect = computed(() => canWrite.value && !busy.value);
 const writable = computed(() => canSelect.value && !selecting.size);
 const currentProfile = computed(() => profiles.value.find(item => item.name === selectedProfile.value));
@@ -219,31 +237,66 @@ async function refreshDashboard() {
   }
 }
 
+// One timer for both periodic reads and retries. A slow response must not
+// queue a second poll or cause a burst of requests when the page returns.
+function schedulePoll() {
+  window.clearTimeout(poll);
+  if (!mounted || props.preview || props.visible === false || document.hidden) return;
+  const retry = statusFailures.value > 0 && statusFailures.value < failureLimit;
+  poll = window.setTimeout(resumePolling, retry ? 2000 : 8000);
+}
+
+function resumePolling() {
+  window.clearTimeout(poll);
+  if (props.visible === false || document.hidden) return;
+  if (busy.value) schedulePoll();
+  else void refresh();
+}
+
 async function refresh() {
-  if (props.preview) return;
+  if (!mounted || props.preview) return;
   if (loading.value) {
     refreshQueued.value = true;
     return;
   }
+  window.clearTimeout(poll);
   loading.value = true;
+  const session = props.session?.csrfToken;
   try {
     const [state, sources] = await Promise.allSettled([gateway.status(), gateway.profiles()]);
-    status.value = state.status === "fulfilled" ? state.value : undefined;
+    if (!mounted || session !== props.session?.csrfToken || refreshQueued.value) return;
+    // A failed read says nothing about the switch. Keep the last confirmed
+    // snapshot, including the selected profile and the dashboard.
+    if (state.status === "fulfilled") {
+      status.value = state.value;
+      statusFailures.value = 0;
+      statusAuthError.value = "";
+    } else if (state.reason instanceof GatewayHttpError && [401, 403].includes(state.reason.status)) {
+      statusAuthError.value = worldErrorMessage(state.reason);
+      if (state.reason.status === 401 && props.visible !== false) emit("sessionExpired");
+      return;
+    } else {
+      statusFailures.value++;
+    }
     if (sources.status === "fulfilled") {
       profiles.value = sources.value.profiles;
       if (editedName.value !== presetId && !editedProfile.value) editedName.value = profiles.value.find(item => item.active)?.name ?? presetId;
     }
-    if (state.status === "rejected") throw state.reason;
+    if (state.status === "rejected") {
+      if (sources.status === "rejected" && sources.reason instanceof GatewayHttpError
+          && [401, 403].includes(sources.reason.status)) throw sources.reason;
+      return;
+    }
+    if (!state.value.active) {
+      dashboardRead++;
+      dashboard.value = undefined;
+    }
     if (sources.status === "rejected") throw sources.reason;
     const nextStatus = state.value;
     const nextProfiles = sources.value;
     const wanted = nextStatus.profile ?? nextProfiles.profiles.find(item => item.active)?.name ?? nextProfiles.profiles[0]?.name ?? "";
     if (nextStatus.active || !profiles.value.some(item => item.name === selectedProfile.value)) selectedProfile.value = wanted;
-    if (!nextStatus.active) {
-      dashboardRead++;
-      dashboard.value = undefined;
-    }
-    else if (active.value === "dashboard" || active.value === "rules") {
+    if (nextStatus.active && (active.value === "dashboard" || active.value === "rules")) {
       await refreshDashboard();
     }
     refreshError.value = "";
@@ -255,7 +308,7 @@ async function refresh() {
     if (refreshQueued.value) {
       refreshQueued.value = false;
       void refresh();
-    }
+    } else schedulePoll();
   }
 }
 
@@ -277,7 +330,7 @@ async function waitTask(initial: WorldTask | null, onFailure?: (task: WorldTask)
   return { ok: false };
 }
 
-async function action(command: WorldAction, success: string) {
+async function action(command: WorldAction, success = "") {
   if (!writable.value) return false;
   busy.value = true;
   error.value = "";
@@ -298,8 +351,11 @@ async function action(command: WorldAction, success: string) {
 }
 
 async function toggle() {
-  if (status.value?.enabled) await action({ action: "disable" }, "World 已关闭");
-  else if (currentProfile.value) await action({ action: "activate", profile: selectedProfile.value, revision: currentProfile.value.revision }, "World 已启用");
+  if (statusFailures.value || !writable.value) return;
+  // The live heading and switch both come from the next confirmed read.
+  // A task receipt alone must not announce a change while that read is pending.
+  if (status.value?.enabled) await action({ action: "disable" });
+  else if (currentProfile.value) await action({ action: "activate", profile: selectedProfile.value, revision: currentProfile.value.revision });
   else error.value = "请先导入一个 YAML 配置。";
 }
 
@@ -730,24 +786,21 @@ watch(active, value => {
   if (value === "logs") void logPoller.refresh();
 });
 watch(() => props.visible, value => {
-  if (value) {
-    void refresh();
-    if (active.value === "logs") void logPoller.refresh();
-  }
+  resumePolling();
+  if (value && active.value === "logs") void logPoller.refresh();
 });
 onMounted(() => {
-  void refresh();
+  document.addEventListener("visibilitychange", resumePolling);
+  resumePolling();
   logPoller.start();
   if (active.value === "logs") void logPoller.refresh();
-  poll = window.setInterval(() => {
-    if (!busy.value && props.visible !== false && !document.hidden) void refresh();
-  }, 8000);
 });
 onBeforeUnmount(() => {
   mounted = false;
   sourceRequest += 1;
   logPoller.stop();
-  if (poll !== undefined) window.clearInterval(poll);
+  document.removeEventListener("visibilitychange", resumePolling);
+  window.clearTimeout(poll);
 });
 </script>
 
@@ -760,12 +813,13 @@ onBeforeUnmount(() => {
         <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
         <div class="world-layout world-layout--standard">
           <OsGlass class="card world-home-card">
-            <div class="world-run-state">
+            <div class="world-run-state" :aria-busy="statusFailures > 0 || busy || undefined">
               <img class="world-power-logo" :src="worldLogo[theme]" alt="" draggable="false">
-              <div><strong>{{ !status ? "状态待检测" : status.safeMode ? "恢复模式" : running ? "运行中" : status.enabled ? "已启用，内核未运行" : "已关闭" }}</strong>
+              <div><strong aria-live="polite">{{ !status ? (statusWarning ? "状态未知" : "正在检查") : status.safeMode ? "恢复模式" : running ? "运行中" : status.enabled ? "已启用，内核未运行" : "已关闭" }}</strong>
                 <small>{{ status?.profile || (status ? "没有已启用的配置" : "—") }}</small></div>
-              <ActionButton plain class="world-switch" role="switch" aria-label="启用 World"
-                :aria-checked="status?.enabled === true" :disabled="!writable" :action="toggle"><span></span></ActionButton>
+              <ActionButton v-if="status" plain class="world-switch" role="switch" aria-label="启用 World"
+                :aria-checked="status.enabled"
+                :disabled="!writable || statusFailures > 0" :action="toggle"><span></span></ActionButton>
             </div>
             <div class="world-outlet"><dl><dt>当前配置</dt><dd>{{ status?.profile || "—" }}</dd></dl>
               <span class="world-chip" :data-status="running ? 'ready' : 'diagnostic'">{{ !status ? "待检测" : running ? "内核就绪" : "未启动" }}</span></div>
@@ -809,7 +863,7 @@ onBeforeUnmount(() => {
 
       <template #rules>
         <PageHeading><h1>规则</h1></PageHeading>
-        <p v-if="error || refreshError" class="world-feedback" role="status">{{ error || refreshError }}</p>
+        <p v-if="statusWarning || error || refreshError" class="world-feedback" role="status">{{ statusWarning || error || refreshError }}</p>
         <OsGlass class="card world-rule-panel">
           <div class="world-card-title"><div><h2>当前配置规则</h2>
             <small>{{ dashboard?.rules?.length ?? 0 }} 条来自 World 原生内核</small></div>

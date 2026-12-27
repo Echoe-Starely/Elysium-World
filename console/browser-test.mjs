@@ -11,6 +11,66 @@ const { chromium } = fromHost("playwright");
 const { parse } = fromHost("yaml");
 const { preview } = await import(pathToFileURL(fromHost.resolve("vite")));
 const { routerFixture } = await import(pathToFileURL(join(host, "tests/router-fixture.mjs")));
+
+// Exercise the actual module's timers. Start after the ecosystem's own read.
+async function checkStatusRecovery(page, running) {
+  const power = page.getByRole("switch", {name:"启用 World"});
+  const label = page.locator(".world-run-state strong");
+  const warning = page.locator(".world-feedback:visible");
+  const appearance = () => power.evaluate(button => {
+    const style = getComputedStyle(button);
+    return [button.getAttribute("aria-checked"), style.backgroundColor, style.justifyContent, style.opacity];
+  });
+  await power.waitFor();
+  const before = await appearance();
+  assert.equal(before[0], "true");
+  const path = "**/api/v1/world/status";
+  const readings = [
+    {status:503, json:{}},
+    {json:{...running, enabled:false}}, // inconsistent snapshot
+    {body:"invalid JSON"},
+    {json:running},
+    {json:{...running, active:false}}, // configured on, core not ready
+    {status:503, json:{}}, // disable accepted, confirmation still missing
+    {json:{...running, enabled:false, active:false, profile:null}},
+    {json:running},
+  ];
+  let count = 0, commands = 0;
+  const read = route => route.fulfill(readings[count++] ?? {json:running});
+  const action = "**/api/v1/world/action";
+  const disable = route => {
+    assert.deepEqual(route.request().postDataJSON(), {action:"disable"});
+    commands++;
+    return route.fulfill({json:{schemaVersion:1,task:null}});
+  };
+  await page.route(path, read);
+  await page.route(action, disable);
+  try {
+    for (let i=0; i<readings.length; i++) {
+      const response = page.waitForResponse(r => r.url().endsWith("/world/status"),
+        {timeout:[1,2,6].includes(i) ? 4500 : 12000});
+      if (i === 5) await power.press("Space");
+      await response;
+      assert.equal(count, i+1);
+      if (i === 0 || i === 5) {
+        await page.locator('.world-run-state[aria-busy=true] .world-switch:disabled').waitFor();
+        await warning.waitFor({state:"hidden"});
+      }
+      if (i === 2) await warning.filter({hasText:"上次确认"}).waitFor();
+      if (i === 3) await page.locator(".world-switch:enabled").waitFor();
+      if (i >= 4) await label.getByText(["已启用，内核未运行","已启用，内核未运行","已关闭","运行中"][i-4],{exact:true}).waitFor();
+      if (i === 6) assert.equal(await power.getAttribute("aria-checked"), "false");
+      else assert.deepEqual(await appearance(), before);
+      assert.equal(await warning.count(), i === 2 ? 1 : 0);
+      if (i < 4) assert.equal(await label.innerText(), "运行中");
+    }
+    assert.equal(commands, 1);
+  } finally {
+    await page.unroute(action, disable);
+    await page.unroute(path, read);
+  }
+}
+
 const server = await preview({ root: join(host,"apps/console"), configFile:false,
   preview:{ host:"127.0.0.1", port:0, strictPort:true } });
 let browser;
@@ -143,6 +203,10 @@ try {
     try {
       await page.goto(url);
       await text("打开 World").click();
+      if (width === 390 && theme === "dark") {
+        await checkStatusRecovery(page, {...router.api["world/status"],profile:old.name,revision:old.revision});
+        assert.deepEqual(writes, []);
+      }
       await text("订阅").click();
       await page.locator(".world-yaml-editor").waitFor();
       await text("Elysium.yaml").click();

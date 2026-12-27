@@ -38,7 +38,14 @@ function upload(token: string): HeadersInit {
 }
 
 export const worldGateway = {
-  status: () => request("status", isWorldStatus),
+  async status() {
+    const state = await request("status", isWorldStatus);
+    // Do not render an inconsistent or failed snapshot as a confirmed shutdown.
+    if (state.error || (!state.enabled && (state.active || state.profile || state.source))) {
+      throw new Error("World 状态未确认");
+    }
+    return state;
+  },
   profiles: () => request("sources", isWorldProfiles),
   source: (profile: string, token: string) => request(
     "config?" + new URLSearchParams({ source: profile }),
