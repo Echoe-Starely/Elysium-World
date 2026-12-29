@@ -9,6 +9,7 @@ use crate::socks::Target;
 
 pub(super) enum Matcher {
     All,
+    Rematch(Vec<String>),
     Domain(String),
     Suffix(String),
     Keyword(String),
@@ -43,6 +44,7 @@ impl Matcher {
     ) -> Match {
         let matched = match self {
             Self::All => true,
+            Self::Rematch(_) => false, // handled by the profile's current rematch context
             Self::ProcessName => {
                 return match source {
                     super::ProcessOrigin::LanClient => Match::No,
@@ -127,6 +129,9 @@ pub(super) fn compile(doc: &Value, resources: &Resources) -> io::Result<Vec<Rule
         let parts: Vec<_> = text.split(',').map(str::trim).collect();
         let (matcher, policy) = match parts.as_slice() {
             ["MATCH", policy] if i + 1 == list.len() => (Matcher::All, *policy),
+            ["REMATCH-NAME", labels, policy] if !labels.is_empty() => {
+                (Matcher::Rematch(labels.split('/').map(str::to_string).collect()), *policy)
+            }
             ["PROCESS-NAME", process, policy]
                 if !process.is_empty()
                     && process.len() <= 255

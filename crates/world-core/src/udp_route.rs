@@ -77,6 +77,7 @@ fn closed() -> io::Error {
 
 #[derive(Clone, Copy)]
 enum Framing {
+    Vmess,
     Trojan,
     LengthPrefixed,
     Xudp,
@@ -87,7 +88,7 @@ struct PacketWriter {
     sent_first: bool,
 }
 
-struct Framed {
+pub(crate) struct Framed {
     framing: Framing,
     target: Target,
     writer: Mutex<PacketWriter>,
@@ -102,6 +103,11 @@ impl Drop for Framed {
     }
 }
 impl Framed {
+    #[cfg(world_clients)]
+    pub(crate) fn chained(via: &Route, target: &Target) -> Self {
+        let stream = crate::clients::chain::tunnel(via, target.clone(), true);
+        Self::new(stream, target, Framing::LengthPrefixed)
+    }
     fn new(stream: BoxStream, target: &Target, framing: Framing) -> Self {
         let (mut reader, writer) = split(stream);
         let (tx, rx) = mpsc::channel(8);
@@ -128,7 +134,7 @@ impl Framed {
             reader: task,
         }
     }
-    async fn send(&self, payload: &[u8]) -> io::Result<()> {
+    pub(crate) async fn send(&self, payload: &[u8]) -> io::Result<()> {
         if self.reader.is_finished() {
             return Err(closed());
         }
@@ -146,6 +152,12 @@ impl Framed {
             writer.sent_first = true;
             return writer.stream.flush().await;
         }
+        if matches!(self.framing, Framing::Vmess) {
+            if writer.stream.write(payload).await? != payload.len() {
+                return Err(invalid("partial VMess packet"));
+            }
+            return writer.stream.flush().await;
+        }
         let mut buf = Vec::with_capacity(payload.len() + 32);
         if let Framing::Trojan = self.framing {
             self.target.append_address(&mut buf);
@@ -159,7 +171,7 @@ impl Framed {
         writer.stream.write_all(&buf).await?;
         writer.stream.flush().await
     }
-    async fn recv(&self) -> io::Result<Vec<u8>> {
+    pub(crate) async fn recv(&self) -> io::Result<Vec<u8>> {
         self.packets.lock().await.recv().await.ok_or_else(closed)
     }
 }
@@ -168,6 +180,15 @@ async fn read_packet<R: AsyncRead + Unpin>(
     framing: Framing,
 ) -> io::Result<(Option<Target>, Vec<u8>)> {
     let source = match framing {
+        Framing::Vmess => {
+            let mut body = vec![0; 65535];
+            let n = reader.read(&mut body).await?;
+            if n == 0 {
+                return Err(closed());
+            }
+            body.truncate(n);
+            return Ok((None, body));
+        }
         Framing::LengthPrefixed => None,
         Framing::Trojan => Some(socks::read_target(reader).await?),
         Framing::Xudp => {
@@ -266,12 +287,24 @@ impl DirectCandidates {
 
 fn next_direct_attempt(deadline: Instant) -> Instant {
     let now = Instant::now();
-    let wait = (deadline.saturating_duration_since(now) / 2)
-        .clamp(Duration::from_millis(25), crate::address_race::FALLBACK_DELAY);
+    let wait = (deadline.saturating_duration_since(now) / 2).clamp(
+        Duration::from_millis(25),
+        crate::address_race::FALLBACK_DELAY,
+    );
     now + wait
 }
 
 enum Channel {
+    Socks {
+        socket: UdpSocket,
+        control: Control,
+        target: Target,
+    },
+    WireGuard(Box<crate::wireguard::Datagrams>),
+    Snell(Box<crate::snell::Datagrams>),
+    Ssr(Box<crate::ssr::Datagrams>),
+    Tuic(Box<crate::tuic::Datagrams>),
+    Ss(Box<crate::proxy::Datagrams>),
     Direct(Direct),
     Quic(Datagrams),
     Stream(Framed),
@@ -279,6 +312,61 @@ enum Channel {
 impl Channel {
     async fn through(front: &Front, target: &Target) -> io::Result<Self> {
         match front {
+            #[cfg(world_clients)]
+            Front::Client(p) => Ok(Self::Stream(Framed::new(
+                p.open(target, true).await?,
+                target,
+                Framing::LengthPrefixed,
+            ))),
+            Front::Proxy(p) => match p.ss_udp(target).await? {
+                Some(s) => Ok(Self::Ss(Box::new(s))),
+                None => Ok(Self::Stream(Framed::new(
+                    p.open(target, true).await?,
+                    target,
+                    if p.xudp {
+                        Framing::Xudp
+                    } else {
+                        Framing::Vmess
+                    },
+                ))),
+            },
+            Front::WireGuard(p) => Ok(Self::WireGuard(Box::new(p.datagrams(target).await?))),
+            Front::Snell(p) => Ok(Self::Snell(Box::new(p.datagrams(target).await?))),
+            Front::Ssr(p) => Ok(Self::Ssr(Box::new(p.datagrams(target).await?))),
+            Front::Tuic(p) => Ok(Self::Tuic(Box::new(p.datagrams(target).await?))),
+            Front::Forward(peer, server) => {
+                if !matches!(server.protocol, LandingProtocol::Socks5) {
+                    return Err(io::ErrorKind::Unsupported.into());
+                }
+                let mut stream = crate::front_dial::tcp(peer.resolve().await?).await?;
+                let addr = stream.peer_addr()?;
+                let auth = server
+                    .credentials
+                    .as_ref()
+                    .map(|(u, p)| (u.as_str(), p.as_str()));
+                let relay = socks::associate(&mut stream, &server.address, auth).await?;
+                // Only send to the verified control peer. A subscription cannot
+                // direct a local UDP socket to another machine via BND.ADDR.
+                if relay.ip() != Some(addr.ip())
+                    && !(relay.domain().is_some() && relay.domain() == server.address.domain())
+                {
+                    return Err(io::ErrorKind::PermissionDenied.into());
+                }
+                let socket = UdpSocket::bind(if addr.is_ipv4() {
+                    "0.0.0.0:0"
+                } else {
+                    "[::]:0"
+                })
+                .await?;
+                socket
+                    .connect(SocketAddr::new(addr.ip(), relay.port()))
+                    .await?;
+                Ok(Self::Socks {
+                    socket,
+                    control: Control::monitor(Box::new(stream)),
+                    target: target.clone(),
+                })
+            }
             Front::Vless(front) => Ok(Self::Stream(Framed::new(
                 front.open(target, true).await?,
                 target,
@@ -308,6 +396,25 @@ impl Channel {
                 Ok(())
             }
             Self::Stream(s) => s.send(data).await,
+            Self::Ss(s) => s.send(data).await,
+            Self::WireGuard(s) => s.send(data).await,
+            Self::Snell(s) => s.send(data).await,
+            Self::Ssr(s) => s.send(data).await,
+            Self::Tuic(s) => s.send(data).await,
+            Self::Socks {
+                socket,
+                control,
+                target,
+            } => {
+                if *control.ended.borrow() {
+                    return Err(closed());
+                }
+                let mut packet = vec![0, 0, 0];
+                target.append_address(&mut packet);
+                packet.extend(data);
+                socket.send(&packet).await?;
+                Ok(())
+            }
             Self::Quic(s) => s.send(data).await,
         }
     }
@@ -315,6 +422,34 @@ impl Channel {
         match self {
             Self::Direct(direct) => direct.recv().await,
             Self::Stream(s) => s.recv().await,
+            Self::Ss(s) => s.recv().await,
+            Self::WireGuard(s) => s.recv().await,
+            Self::Snell(s) => s.recv().await,
+            Self::Ssr(s) => s.recv().await,
+            Self::Tuic(s) => s.recv().await,
+            Self::Socks {
+                socket,
+                control,
+                target,
+            } => {
+                let mut buf = vec![0; 65535];
+                let mut ended = control.ended.clone();
+                loop {
+                    let n = tokio::select! {
+                        _=ended.wait_for(|v|*v)=>return Err(closed()),
+                        n=socket.recv(&mut buf)=>n?
+                    };
+                    if !buf[..n].starts_with(&[0, 0, 0]) {
+                        continue;
+                    }
+                    let mut data = &buf[3..n];
+                    if let Ok(peer) = socks::read_target(&mut data).await
+                        && target.matches_reply(&peer)
+                    {
+                        return Ok(data.to_vec());
+                    }
+                }
+            }
             Self::Quic(s) => s.recv().await,
         }
     }
@@ -488,7 +623,15 @@ pub(crate) async fn open(
     }
     crate::timing::stage("udp-route");
     let (channel, control) = match route {
-        Route::Reject => {
+        Route::Dns => (
+            Channel::Stream(Framed::new(
+                crate::dns::outbound(true)?,
+                target,
+                Framing::LengthPrefixed,
+            )),
+            None,
+        ),
+        Route::Reject | Route::Rematch { .. } => {
             crate::timing::stage("policy");
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -527,7 +670,10 @@ pub(crate) async fn open(
                 landing: None,
                 target: target.clone(),
             };
-            return Ok((flow, (direct && candidates.peers.len() > 0).then_some(candidates)));
+            return Ok((
+                flow,
+                (direct && candidates.peers.len() > 0).then_some(candidates),
+            ));
         }
         Route::Proxy { udp: false, .. } => {
             return Err(io::Error::new(
@@ -597,6 +743,38 @@ pub(crate) async fn open(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    #[ignore = "requires tests/world_protocol_interop.py in an isolated namespace"]
+    async fn native_protocol_matrix() {
+        use crate::profile::Profile;
+        let file = std::env::var("WORLD_FIXTURE_CONFIG").unwrap();
+        let base = std::path::Path::new(".");
+        let inputs = Profile::read_inputs(&file, base, true, &Default::default())
+            .await
+            .unwrap();
+        let (_, profile) = Profile::compile(inputs, &Default::default(), &file, base, None)
+            .await
+            .unwrap();
+        let target: Target = std::env::var("WORLD_FIXTURE_TARGET")
+            .unwrap()
+            .parse()
+            .unwrap();
+        let route = profile.route(&target);
+        assert!(matches!(route, Route::Proxy { udp: true, .. }));
+        timeout(Duration::from_secs(8), async {
+            let (flow, _) = open(route, &target, None, None, b"first").await.unwrap();
+            assert_eq!(flow.recv().await.unwrap(), b"first");
+            let large = std::env::var_os("WORLD_FIXTURE_LARGE").is_some();
+            for size in [1250, if large { 3600 } else { 1024 }, 32] {
+                let body = (0..size).map(|i| (i % 241) as u8).collect::<Vec<_>>();
+                flow.send(&body).await.unwrap();
+                assert_eq!(flow.recv().await.unwrap(), body);
+            }
+        })
+        .await
+        .unwrap();
+    }
+
     // Invoked with ephemeral loopback peers by world_core_reality.py.
     #[tokio::test]
     #[ignore = "requires an independent local REALITY/Vision peer"]

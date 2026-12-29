@@ -2,6 +2,8 @@
 
 Run as root in a network namespace with only lo: python3 world_core_tcp_policy_dns.py --core ELF.
 The GeoIP fixture assigns one documentation address to CN. No public routes or services are used.
+Optionally set WORLD_DOMESTIC_BOOT to an offline release fixture with hosts mapped to
+192.0.2.31 and pass --domestic-tests PATH to the world-core test executable.
 """
 import argparse
 import asyncio
@@ -9,6 +11,7 @@ from collections import Counter
 from contextlib import ExitStack
 import hashlib
 import json
+import os
 from pathlib import Path
 import socket
 import ssl
@@ -110,7 +113,7 @@ async def serve_peer(directory):
             server.close()
 
 
-async def exercise(core, directory):
+async def exercise(core, directory, domestic_tests=None):
     queries = Counter()
 
     def dns(transport, packet, client):
@@ -185,17 +188,28 @@ async def exercise(core, directory):
                         finally:
                             writer.close()
                             await writer.wait_closed()
+                if domestic_tests:
+                    test = "profile::tests::domestic_site_uses_direct_while_overseas_destinations_keep_the_landing"
+                    env = dict(os.environ, WORLD_DOMESTIC_ORIGIN=f"{GEO}:{ORIGIN_PORT}")
+                    result = await asyncio.to_thread(
+                        subprocess.run, [domestic_tests, "--ignored", "--exact", test],
+                        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=45)
+                    assert result.returncode == 0 and b"1 passed" in result.stdout, test
             finally:
                 command("ip", "link", "del", "wire-core")
     assert queries == Counter({name: 1 for name in ANSWERS}), queries
     observed = [json.loads(line) for line in (directory / "events").read_text().splitlines()]
+    if domestic_tests:
+        assert observed[-9:] == [["origin", GEO, ROUTER]] * 9
+        observed = observed[:-9]
     assert observed == [["origin", GEO, ROUTER], ["origin", CIDR, ROUTER],
                         ["front", FOREIGN, ORIGIN_PORT], ["origin", FOREIGN, PEER],
                         ["front", EXPLICIT, ORIGIN_PORT], ["origin", CIDR, PEER],
                         ["front", NATIVE4, ORIGIN_PORT], ["origin", NATIVE4, PEER],
                         ["front", NATIVE6, ORIGIN_PORT], ["origin", NATIVE6, PEER6]], observed
     return {"status": "PASS", "coreSha256": hashlib.sha256(core.read_bytes()).hexdigest(), "usesPhysicalDevices": False,
-            "dnsQueries": dict(queries), "wireEvents": observed, "rejected": list(rejected)}
+            "dnsQueries": dict(queries), "wireEvents": observed, "rejected": list(rejected),
+            **({"domesticDirectEchoes": 9} if domestic_tests else {})}
 
 
 if __name__ == "__main__":
@@ -203,6 +217,7 @@ if __name__ == "__main__":
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--core", type=Path)
     mode.add_argument("--peer", type=Path)
+    parser.add_argument("--domestic-tests", type=Path, help="Rust test executable for WORLD_DOMESTIC_BOOT")
     parser.add_argument("--output", type=Path, help="write the verified DNS and wire observations as JSON")
     args = parser.parse_args()
     if args.peer:
@@ -211,7 +226,9 @@ if __name__ == "__main__":
         assert socket.if_nameindex() == [(1, "lo")], "an empty private network namespace is required"
         command("ip", "link", "set", "lo", "up")
         with tempfile.TemporaryDirectory(prefix="tcp-policy-") as folder:
-            result = asyncio.run(asyncio.wait_for(exercise(args.core.resolve(strict=True), Path(folder)), 24))
+            result = asyncio.run(asyncio.wait_for(
+                exercise(args.core.resolve(strict=True), Path(folder), args.domestic_tests),
+                75 if args.domestic_tests else 24))
         print(json.dumps(result))
         if args.output:
             args.output.write_text(json.dumps(result, indent=2) + "\n")

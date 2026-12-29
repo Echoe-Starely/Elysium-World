@@ -27,6 +27,26 @@ pub(crate) fn active() -> Option<Arc<Policy>> {
     ACTIVE.try_with(Clone::clone).ok().flatten()
 }
 
+/// A named DNS outbound terminates DNS locally using the active profile.
+/// TCP DNS and the internal UDP channel share the same u16 length framing.
+pub(crate) fn outbound(udp: bool) -> io::Result<crate::BoxStream> {
+    let policy = active().ok_or_else(|| io::Error::other("DNS outbound needs a DNS policy"))?;
+    let (stream, mut service) = tokio::io::duplex(65537);
+    tokio::spawn(async move {
+        while let Ok(len) = service.read_u16().await {
+            let mut packet = vec![0; usize::from(len)];
+            if service.read_exact(&mut packet).await.is_err() { break; }
+            let Some(reply) = wire::answer_with_map(None, &packet, !udp, Some(&policy), None).await
+                else { break };
+            let Ok(size) = u16::try_from(reply.len()) else { break };
+            if service.write_u16(size).await.is_err() || service.write_all(&reply).await.is_err() {
+                break;
+            }
+        }
+    });
+    Ok(Box::new(stream))
+}
+
 /// Opens a plain TCP stream to a destination through the selected front and
 /// landing. Used to carry DNS queries through the proxy chain when the
 /// configured upstreams are not reachable directly.

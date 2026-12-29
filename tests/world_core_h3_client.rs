@@ -1,4 +1,6 @@
 use bytes::Buf;
+use hy_quinn as quinn;
+use hy_rustls as rustls;
 use quinn::crypto::rustls::QuicClientConfig;
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use std::sync::Arc;

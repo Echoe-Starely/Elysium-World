@@ -46,6 +46,8 @@ impl Path {
             }) => "chain",
             Some(Route::Proxy { .. }) => "single",
             Some(Route::Direct) => "direct",
+            Some(Route::Dns) => "dns",
+            Some(Route::Rematch { .. }) => "rematch",
             Some(Route::DesktopFront) => "desktop-direct",
             Some(Route::Reject) => "reject",
         };

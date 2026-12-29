@@ -1,4 +1,9 @@
-mod salamander;
+mod brutal;
+mod options;
+#[cfg(world_clients)]
+mod routed;
+pub(crate) mod salamander;
+pub(crate) use options::Options;
 mod udp;
 mod wire;
 pub(crate) use udp::Datagrams;
@@ -6,26 +11,25 @@ pub(crate) use udp::Datagrams;
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
     time::Duration,
 };
 
 use http::{HeaderValue, Request};
+use hy_quinn as quinn;
+use hy_rustls as rustls;
 use quinn::{ClientConfig, Connection, Endpoint, EndpointConfig, TokioRuntime, TransportConfig};
 use rustls::pki_types::ServerName;
 use tokio::{
-    io::{AsyncRead, AsyncWrite, ReadBuf},
-    sync::Mutex,
+    sync::Notify,
     task::JoinHandle,
     time::{Instant, timeout},
 };
 
-use crate::BoxStream;
+use crate::{BoxStream, quic_session};
 
 const FRONT_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_BACKOFF: Duration = Duration::from_secs(2);
@@ -33,9 +37,22 @@ const MAX_BACKOFF: Duration = Duration::from_secs(2);
 struct Session {
     connection: Connection,
     datagrams: Option<udp::Hub>,
+    can_spread: bool,
     _endpoint: Endpoint,
     http_driver: JoinHandle<()>,
     suspect: AtomicBool,
+    progress: crate::quic_session::Progress,
+}
+
+impl Session {
+    fn stale(&self) -> bool {
+        let stats = self.connection.stats();
+        self.progress.stale(
+            stats.frame_tx.stream + stats.frame_tx.datagram,
+            stats.frame_rx.acks + stats.frame_rx.stream + stats.frame_rx.datagram,
+            stats.path.rtt,
+        )
+    }
 }
 
 impl Drop for Session {
@@ -129,8 +146,9 @@ pub struct Hy2Front {
     server_name: String,
     password: HeaderValue,
     salamander: Option<String>,
+    options: Options,
     tls: ClientConfig,
-    state: Mutex<State>,
+    pool: quic_session::Pool<State>,
 }
 
 impl Hy2Front {
@@ -140,6 +158,26 @@ impl Hy2Front {
         password: String,
         salamander: Option<String>,
         ca_pem: Option<String>,
+    ) -> io::Result<Self> {
+        Self::configured(
+            server,
+            server_name,
+            password,
+            salamander,
+            ca_pem,
+            crate::trojan::CertificatePolicy::Strict,
+            Options::default(),
+        )
+    }
+
+    pub(crate) fn configured(
+        server: String,
+        server_name: String,
+        password: String,
+        salamander: Option<String>,
+        ca_pem: Option<String>,
+        policy: crate::trojan::CertificatePolicy,
+        options: Options,
     ) -> io::Result<Self> {
         let _: crate::socks::Target = server.parse()?;
         let server_name = if server_name.is_empty() {
@@ -161,32 +199,28 @@ impl Hy2Front {
         if salamander.as_ref().is_some_and(|key| key.len() < 4) {
             return Err(invalid("Salamander requires a key of at least four bytes"));
         }
-        let roots = crate::tls::roots(ca_pem.as_deref())?;
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let mut tls = rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13])
-            .map_err(io::Error::other)?
-            .with_root_certificates(roots)
-            .with_no_client_auth();
+        let mut tls = policy.quic_config(ca_pem.as_deref())?;
         tls.alpn_protocols = vec![b"h3".to_vec()];
         let quic_tls =
             quinn::crypto::rustls::QuicClientConfig::try_from(tls).map_err(io::Error::other)?;
-        let mut tls = ClientConfig::new(Arc::new(quic_tls));
-        let mut transport = TransportConfig::default();
-        transport.keep_alive_interval(Some(Duration::from_secs(10)));
-        transport.congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
-        tls.transport_config(Arc::new(transport));
+        let tls = ClientConfig::new(Arc::new(quic_tls));
         Ok(Self {
             server: server.into(),
             server_name,
             password,
             salamander,
+            options,
             tls,
-            state: Mutex::new(State::default()),
+            pool: Default::default(),
         })
     }
 
-    async fn connect_peer(&self, peer: SocketAddr) -> io::Result<Session> {
+    async fn connect_peer(
+        &self,
+        peer: SocketAddr,
+        demand: &Notify,
+        grace: Option<Duration>,
+    ) -> io::Result<Session> {
         crate::timing::stage("hy2-quic");
         let bind_ip = if peer.is_ipv4() {
             IpAddr::V4(Ipv4Addr::UNSPECIFIED)
@@ -195,28 +229,51 @@ impl Hy2Front {
         };
         let bind = SocketAddr::new(bind_ip, 0);
         let runtime = Arc::new(TokioRuntime);
-        let endpoint = match self.salamander.as_deref() {
-            Some(password) => {
-                let socket = salamander::Socket::bind(bind, peer, password.as_bytes()).await?;
+        let rate = Arc::new(brutal::Rate::new(self.options.disable_loss_compensation));
+        let mut tls = self.tls.clone();
+        let mut transport = TransportConfig::default();
+        transport.keep_alive_interval(Some(Duration::from_secs(10)));
+        if self.options.up != 0 {
+            transport.enable_segmentation_offload(false);
+            transport.congestion_controller_factory(rate.clone());
+        } else {
+            transport
+                .congestion_controller_factory(Arc::new(quinn::congestion::BbrConfig::default()));
+        }
+        tls.transport_config(Arc::new(transport));
+        let endpoint =
+            if self.salamander.is_some() || !self.options.ports.is_empty() || self.server.chained()
+            {
+                let socket = salamander::Socket::bind(
+                    bind,
+                    peer,
+                    self.salamander.as_deref(),
+                    self.options.clone(),
+                    &self.server,
+                )
+                .await?;
                 Endpoint::new_with_abstract_socket(
                     EndpointConfig::default(),
                     None,
                     Arc::new(socket),
                     runtime,
                 )?
-            }
-            None => Endpoint::new(
-                EndpointConfig::default(),
-                None,
-                std::net::UdpSocket::bind(bind)?,
-                runtime,
-            )?,
+            } else {
+                Endpoint::new(
+                    EndpointConfig::default(),
+                    None,
+                    std::net::UdpSocket::bind(bind)?,
+                    runtime,
+                )?
+            };
+        let start = || async {
+            endpoint
+                .connect_with(tls.clone(), peer, &self.server_name)
+                .map_err(io::Error::other)?
+                .await
+                .map_err(io::Error::from)
         };
-        let connection = endpoint
-            .connect_with(self.tls.clone(), peer, &self.server_name)
-            .map_err(io::Error::other)?
-            .await
-            .map_err(io::Error::from)?;
+        let connection = quic_session::reconnect(demand, grace, start).await?;
         crate::timing::stage("hy2-auth");
         let (mut driver, mut sender) =
             h3::client::new(h3_quinn::Connection::new(connection.clone()))
@@ -224,7 +281,7 @@ impl Hy2Front {
                 .map_err(io::Error::other)?;
         let req = Request::post("https://hysteria/auth")
             .header("hysteria-auth", self.password.clone())
-            .header("hysteria-cc-rx", "0")
+            .header("hysteria-cc-rx", self.options.down)
             .header("hysteria-padding", wire::padding(256, 2048))
             .body(())
             .map_err(io::Error::other)?;
@@ -238,6 +295,14 @@ impl Hy2Front {
                 "Hysteria2 front rejected authentication",
             ));
         }
+        let server_rate = response.headers().get("hysteria-cc-rx");
+        rate.negotiated(self.options.up, server_rate);
+        // Preserve one congestion budget for any negotiated or configured rate.
+        let can_spread = self.options.up == 0
+            && self.options.down == 0
+            && server_rate.is_none_or(|v| matches!(v.as_bytes(), b"0" | b"auto"))
+            && self.options.ports.is_empty()
+            && !self.server.chained();
         let datagrams = response
             .headers()
             .get("hysteria-udp")
@@ -252,36 +317,44 @@ impl Hy2Front {
         Ok(Session {
             connection,
             datagrams,
+            can_spread,
             _endpoint: endpoint,
             http_driver,
             suspect: AtomicBool::new(false),
+            progress: Default::default(),
         })
     }
 
-    async fn connect(&self) -> io::Result<Session> {
+    async fn connect(&self, demand: &Notify, grace: Option<Duration>) -> io::Result<Session> {
         crate::timing::stage("front-dns");
         let peers = self.server.resolve().await?;
+        // Multi-address fronts already race alternative endpoints.
+        let grace = grace.filter(|_| peers.len() == 1);
         let racing = AtomicBool::new(false);
-        crate::address_race::connect(
-            peers,
-            crate::address_race::Path::Front(&racing),
-            |peer| self.connect_peer(peer),
-        )
+        crate::address_race::connect(peers, crate::address_race::Path::Front(&racing), |peer| {
+            self.connect_peer(peer, demand, grace)
+        })
         .await
     }
 
-    async fn session(&self) -> io::Result<Arc<Session>> {
+    async fn session(&self, lane: &quic_session::Lane<State>) -> io::Result<Arc<Session>> {
         crate::timing::stage("hy2-session");
-        let mut state = self.state.lock().await;
+        // notify_waiters leaves no stored permit for a future handshake.
+        lane.demand.notify_waiters();
+        let mut state = lane.state.lock().await;
         if let Some(session) = &state.session
             && session.connection.close_reason().is_none()
             && !session.suspect.load(Ordering::Acquire)
+            && !session.stale()
         {
             crate::timing::front_reuse(true);
             return Ok(Arc::clone(session));
         }
         crate::timing::front_reuse(false);
-        state.session = None;
+        let grace = state
+            .session
+            .take()
+            .map(|s| quic_session::grace(s.connection.rtt()));
         if state.retry_at.is_some_and(|t| Instant::now() < t) {
             return Err(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -290,12 +363,14 @@ impl Hy2Front {
         }
         // Only establishment holds this lock. Target opens on a live session run independently.
         let handshake = Handshake(&mut state);
-        let session = timeout(FRONT_TIMEOUT, self.connect()).await.map_err(|_| {
-            io::Error::new(
-                io::ErrorKind::TimedOut,
-                "Hysteria2 front handshake timed out",
-            )
-        })??;
+        let session = timeout(FRONT_TIMEOUT, self.connect(&lane.demand, grace))
+            .await
+            .map_err(|_| {
+                io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Hysteria2 front handshake timed out",
+                )
+            })??;
         Ok(handshake.accept(session))
     }
 
@@ -320,7 +395,13 @@ impl Hy2Front {
         password_method: Option<bool>,
     ) -> io::Result<BoxStream> {
         let request = wire::request(target, password_method)?;
-        let session = self.session().await?;
+        let primary = self.session(&self.pool.primary).await?;
+        let (session, lane) = self
+            .pool
+            .tcp(primary.can_spread, primary, |lane| async move {
+                self.session(&lane).await
+            })
+            .await;
         crate::timing::stage(if password_method.is_some() {
             "hy2-overlap"
         } else {
@@ -340,8 +421,9 @@ impl Hy2Front {
         liveness.complete = true;
         drop(liveness);
         response?;
-        Ok(Box::new(FrontStream {
+        Ok(Box::new(crate::quic_session::Stream {
             _session: session,
+            _lane: lane,
             send,
             recv,
         }))
@@ -351,45 +433,13 @@ impl Hy2Front {
         &self,
         target: &crate::socks::Target,
     ) -> io::Result<Datagrams> {
-        let session = self.session().await?;
+        let session = self.session(&self.pool.primary).await?;
         Datagrams::new(session, target.clone())
     }
 }
 
 fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
-}
-
-struct FrontStream {
-    _session: Arc<Session>,
-    send: quinn::SendStream,
-    recv: quinn::RecvStream,
-}
-
-impl AsyncRead for FrontStream {
-    fn poll_read(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &mut ReadBuf<'_>,
-    ) -> Poll<io::Result<()>> {
-        Pin::new(&mut self.recv).poll_read(cx, buf)
-    }
-}
-
-impl AsyncWrite for FrontStream {
-    fn poll_write(
-        mut self: Pin<&mut Self>,
-        cx: &mut Context<'_>,
-        buf: &[u8],
-    ) -> Poll<io::Result<usize>> {
-        AsyncWrite::poll_write(Pin::new(&mut self.send), cx, buf)
-    }
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_flush(Pin::new(&mut self.send), cx)
-    }
-    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        AsyncWrite::poll_shutdown(Pin::new(&mut self.send), cx)
-    }
 }
 
 #[cfg(test)]
@@ -411,7 +461,7 @@ mod tests {
         );
         let worker = {
             let front = Arc::clone(&front);
-            tokio::spawn(async move { front.session().await.is_ok() })
+            tokio::spawn(async move { front.session(&front.pool.primary).await.is_ok() })
         };
         // Cancel only after the front has actually sent its first QUIC packet.
         let mut packet = [0; 2048];
@@ -421,13 +471,13 @@ mod tests {
             .unwrap();
         worker.abort();
         assert!(worker.await.unwrap_err().is_cancelled());
-        let state = front.state.lock().await;
+        let state = front.pool.primary.state.lock().await;
         assert_eq!(state.failures, 1);
         assert!(state.retry_at.is_some());
         assert!(state.session.is_none());
         drop(state);
         assert!(
-            matches!(front.session().await, Err(err) if err.kind() == io::ErrorKind::NotConnected)
+            matches!(front.session(&front.pool.primary).await, Err(err) if err.kind() == io::ErrorKind::NotConnected)
         );
     }
 
@@ -450,7 +500,8 @@ mod tests {
         transport.max_concurrent_bidi_streams(0u32.into());
         server_cfg.transport_config(Arc::new(transport));
 
-        let server_ep = quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
+        let server_ep =
+            quinn::Endpoint::server(server_cfg, "127.0.0.1:0".parse().unwrap()).unwrap();
         let server_addr = server_ep.local_addr().unwrap();
         let relay = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
         let relay_addr = relay.local_addr().unwrap();
@@ -488,14 +539,17 @@ mod tests {
         ))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
-        .with_root_certificates(roots)
+        .with_root_certificates(rustls::RootCertStore::from_iter(roots.roots))
         .with_no_client_auth();
         client_tls.alpn_protocols = vec![b"h3".to_vec()];
         let quic_client = quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).unwrap();
-        let client_ep =
-            quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+        let client_ep = quinn::Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         let conn = client_ep
-            .connect_with(ClientConfig::new(Arc::new(quic_client)), relay_addr, "localhost")
+            .connect_with(
+                ClientConfig::new(Arc::new(quic_client)),
+                relay_addr,
+                "localhost",
+            )
             .unwrap()
             .await
             .unwrap();
@@ -504,9 +558,11 @@ mod tests {
         let session = Session {
             connection: conn.clone(),
             datagrams: None,
+            can_spread: false,
             _endpoint: client_ep,
             http_driver: tokio::spawn(std::future::pending::<()>()),
             suspect: AtomicBool::new(false),
+            progress: Default::default(),
         };
         let liveness = OpenLiveness::observe(&session);
         let timed_out = timeout(Duration::from_millis(250), conn.open_bi()).await;

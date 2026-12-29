@@ -1,6 +1,7 @@
 use super::Session;
 use crate::socks::Target;
 use bytes::{Buf, Bytes};
+use hy_quinn as quinn;
 use quinn::Connection;
 use std::{
     collections::HashMap,

@@ -60,15 +60,35 @@ pub(super) fn node_catalog(status: &Value) -> (Value, Value) {
         }
         item["name"] = json!(name);
         item["type"] = match record["type"].as_str().unwrap_or("") {
+            "hysteria" => json!("Hysteria"),
             "hysteria2" | "hy2" => json!("Hysteria2"),
             "vless" => json!("Vless"),
             "socks5" => json!("Socks5"),
             "anytls" => json!("AnyTLS"),
             "trojan" => json!("Trojan"),
-            "http" => json!("Http"),
-            "vless" => json!("Vless"),
+            "http" | "https" => json!("Http"),
+            "vmess" => json!("Vmess"),
+            "ss" => json!("Shadowsocks"),
+            "tuic" => json!("Tuic"),
+            "wireguard" => json!("WireGuard"),
+            "snell" => json!("Snell"),
+            "ssr" => json!("ShadowsocksR"),
+            "gost-relay" => json!("GostRelay"),
+            "ssh" => json!("Ssh"),
+            "mieru" => json!("Mieru"),
+            "sudoku" => json!("Sudoku"),
+            "masque" => json!("Masque"),
+            "trusttunnel" => json!("TrustTunnel"),
+            "shadowquic" => json!("ShadowQuic"),
+            "naive" => json!("Naive"),
+            "openvpn" => json!("OpenVPN"),
+            "tailscale" => json!("Tailscale"),
+            "zerotier" => json!("ZeroTier"),
+            "easytier" => json!("EasyTier"),
             "direct" => json!("Direct"),
             "reject" => json!("Reject"),
+            "dns" => json!("Dns"),
+            "rematch" => json!("Rematch"),
             other => json!(other),
         };
         if let Some(source) = record["provider"].as_str() {
@@ -96,6 +116,27 @@ pub(super) fn node_catalog(status: &Value) -> (Value, Value) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_outbound_types_preserve_selected_hops() {
+        let summary = json!({"groups":[{"name":"Front","members":["Node"]},
+            {"name":"Sites","members":["Exit"]}]});
+        for kind in [
+            "anytls", "gost-relay", "hysteria", "hysteria2", "http", "mieru",
+            "naive", "openvpn", "shadowquic", "snell", "socks5", "ss", "ssr",
+            "ssh", "sudoku", "masque", "trusttunnel", "trojan", "tuic", "vless",
+            "vmess", "wireguard", "easytier", "tailscale", "zerotier",
+        ] {
+            let status = json!({"groups":{"Front":["Node"],"Sites":["Exit"]},
+                "selections":{"Front":"Node","Sites":"Exit"},
+                "nodes":{"Node":{"type":kind,"supported":true},
+                         "Exit":{"type":"socks5","supported":true,"dialer-proxy":"Front"}}});
+            let (nodes, providers) = node_catalog(&status);
+            let groups = native_nodes::Catalog::new(&nodes, &providers, &summary)
+                .groups(Some("Sites"), 0, 5);
+            assert_eq!(groups["groups"][0]["selectedHops"], json!(["Node", "Exit"]), "{kind}");
+        }
+    }
     #[test]
     fn native_socket_forwards_known_global_errors_without_leaking_other_errors() {
         use std::io::{BufRead, BufReader};

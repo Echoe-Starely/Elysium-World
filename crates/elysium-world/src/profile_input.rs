@@ -30,13 +30,20 @@ fn yaml_text(bytes: &[u8]) -> Result<&str, CoreError> {
 }
 
 fn parse_document(bytes: &[u8]) -> Result<Value, CoreError> {
-    serde_saphyr::from_str::<Value>(yaml_text(bytes)?).map_err(|_| CoreError::InvalidDocument)
+    let text = yaml_text(bytes)?;
+    if let Some(document) = crate::share::parse(text) {
+        return document.ok_or(CoreError::InvalidDocument);
+    }
+    serde_saphyr::from_str::<Value>(text).map_err(|_| CoreError::InvalidDocument)
 }
 
 pub fn validate_yaml(bytes: &[u8]) -> Value {
     let Ok(text) = yaml_text(bytes) else {
         return json!({"valid": false});
     };
+    if let Some(document) = crate::share::parse(text) {
+        return json!({"valid":document.is_some()});
+    }
     match serde_saphyr::from_str::<Value>(text) {
         Ok(value) => json!({"valid": value.is_object()}),
         Err(error) => match error.location() {
@@ -96,6 +103,7 @@ pub fn render_document(bytes: &[u8], mode: &str) -> Result<Value, CoreError> {
             .and_then(Value::as_array)
             .into_iter()
             .flatten()
+            .filter(|node| crate::subscription::named(node))
             .filter_map(|p| p["name"].as_str())
             .collect();
         let sources: Vec<_> = object

@@ -12,6 +12,8 @@ struct Occupancy {
 pub(crate) struct FlowSlots {
     capacity: usize,
     occupancy: Mutex<Occupancy>,
+    #[cfg(world_clients)]
+    drained: tokio::sync::Notify,
 }
 
 pub(crate) struct FlowPermit {
@@ -24,13 +26,34 @@ impl FlowSlots {
         Arc::new(Self {
             capacity,
             occupancy: Mutex::default(),
+            #[cfg(world_clients)]
+            drained: tokio::sync::Notify::new(),
         })
+    }
+
+    // Called after all listeners have stopped accepting new connections.
+    #[cfg(world_clients)]
+    pub(crate) async fn wait_empty(&self) {
+        loop {
+            let empty = self.drained.notified();
+            if self
+                .occupancy
+                .lock()
+                .expect("flow admission lock poisoned")
+                .total
+                == 0
+            {
+                return;
+            }
+            empty.await;
+        }
     }
 
     pub(crate) fn acquire(self: &Arc<Self>, source: IpAddr, ingress: Source) -> Option<FlowPermit> {
         let source = source.to_canonical();
         let mut busy = self.occupancy.lock().expect("flow admission lock poisoned");
-        self.allows(&busy, source, ingress).then(|| self.register(&mut busy, source))
+        self.allows(&busy, source, ingress)
+            .then(|| self.register(&mut busy, source))
     }
 
     // All listeners lock the process pool first. Check both before changing
@@ -43,13 +66,19 @@ impl FlowSlots {
     ) -> Option<(FlowPermit, FlowPermit)> {
         let source = source.to_canonical();
         let mut total = self.occupancy.lock().expect("flow admission lock poisoned");
-        let mut local = listener.occupancy.lock().expect("flow admission lock poisoned");
+        let mut local = listener
+            .occupancy
+            .lock()
+            .expect("flow admission lock poisoned");
         if !self.allows(&total, source, Source::TransparentUdp)
             || !listener.allows(&local, source, Source::TransparentUdp)
         {
             return None;
         }
-        Some((self.register(&mut total, source), listener.register(&mut local, source)))
+        Some((
+            self.register(&mut total, source),
+            listener.register(&mut local, source),
+        ))
     }
 
     fn allows(&self, busy: &Occupancy, source: IpAddr, ingress: Source) -> bool {
@@ -86,6 +115,10 @@ impl Drop for FlowPermit {
             .lock()
             .expect("flow admission lock poisoned");
         busy.total -= 1;
+        #[cfg(world_clients)]
+        if busy.total == 0 {
+            self.pool.drained.notify_waiters();
+        }
         let count = busy
             .by_source
             .get_mut(&self.source)
@@ -101,17 +134,38 @@ impl Drop for FlowPermit {
 mod tests {
     use super::*;
 
+    #[cfg(world_clients)]
+    #[tokio::test]
+    async fn drain_tracks_the_last_permit_and_an_already_empty_pool() {
+        let pool = FlowSlots::new(16);
+        let addr = IpAddr::from([192, 0, 2, 1]);
+        let a = pool.acquire(addr, Source::Socks).unwrap();
+        let b = pool.acquire(addr, Source::Socks).unwrap();
+        let drain = pool.wait_empty();
+        tokio::pin!(drain);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        drop(a);
+        assert!(futures_util::poll!(&mut drain).is_pending());
+        drop(b);
+        assert!(futures_util::poll!(&mut drain).is_ready());
+        pool.wait_empty().await;
+    }
+
     #[tokio::test]
     async fn two_udp_listeners_share_one_pool_and_cancel_returns_both_permits() {
         let global = FlowSlots::new(16);
         let v4 = FlowSlots::new(8);
         let v6 = FlowSlots::new(32);
         let client = |n| IpAddr::from([192, 0, 2, n]);
-        let mut held4: Vec<_> = (1..=7).map(|n| global.acquire_udp(&v4, client(n)).unwrap()).collect();
+        let mut held4: Vec<_> = (1..=7)
+            .map(|n| global.acquire_udp(&v4, client(n)).unwrap())
+            .collect();
         let extra = global.acquire_udp(&v4, client(7)).unwrap();
         // A full listener rejects without charging the global pool.
         assert!(global.acquire_udp(&v4, client(9)).is_none());
-        let mut held6: Vec<_> = (1..=8).map(|n| global.acquire_udp(&v6, client(n)).unwrap()).collect();
+        let mut held6: Vec<_> = (1..=8)
+            .map(|n| global.acquire_udp(&v6, client(n)).unwrap())
+            .collect();
         assert!(global.acquire_udp(&v6, client(9)).is_none());
         assert_eq!(v6.occupancy.lock().unwrap().total, 8);
         let task = tokio::spawn(async move {
@@ -138,7 +192,9 @@ mod tests {
         let b = FlowSlots::new(32);
         let heavy = IpAddr::from([192, 0, 2, 1]);
         let other = IpAddr::from([192, 0, 2, 2]);
-        let mut held: Vec<_> = (0..7).map(|_| global.acquire_udp(&a, heavy).unwrap()).collect();
+        let mut held: Vec<_> = (0..7)
+            .map(|_| global.acquire_udp(&a, heavy).unwrap())
+            .collect();
         assert!(global.acquire_udp(&a, heavy).is_none());
         held.extend((0..7).map(|_| global.acquire_udp(&b, heavy).unwrap()));
         assert!(global.acquire_udp(&b, heavy).is_none());

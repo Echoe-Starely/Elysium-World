@@ -171,14 +171,21 @@ async fn read_address<S: AsyncRead + Unpin>(stream: &mut S, kind: u8) -> io::Res
 
 /// Negotiate the local no-auth TCP endpoint. The caller reports success only after dialing.
 pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::Result<Target> {
-    let mut greeting = [0; 2];
-    stream.read_exact(&mut greeting).await?;
+    // The usual single-method greeting fits in one read. Limit read-ahead
+    // to three bytes so a valid pipelined CONNECT stays on the stream.
+    let mut greeting = [0; 2 + u8::MAX as usize];
+    let n = stream.read(&mut greeting[..3]).await?;
+    if n < 2 {
+        stream.read_exact(&mut greeting[n..2]).await?;
+    }
     if greeting[0] != VERSION {
         return Err(invalid("unsupported SOCKS version"));
     }
-    let mut methods = vec![0; usize::from(greeting[1])];
-    stream.read_exact(&mut methods).await?;
-    if !methods.contains(&NO_AUTH) {
+    let end = 2 + usize::from(greeting[1]);
+    if n.max(2) < end {
+        stream.read_exact(&mut greeting[n.max(2)..end]).await?;
+    }
+    if !greeting[2..end].contains(&NO_AUTH) {
         stream.write_all(&[VERSION, 0xff]).await?;
         stream.flush().await?;
         return Err(invalid("no supported local SOCKS authentication method"));
@@ -202,14 +209,37 @@ pub async fn request<S: AsyncRead + AsyncWrite + Unpin>(stream: &mut S) -> io::R
         reply(stream, 8).await?;
         return Err(invalid("unsupported SOCKS request address type"));
     }
-    let host = match read_address(stream, header[3]).await {
-        Err(err) if err.kind() == ErrorKind::InvalidData => {
-            reply(stream, 1).await?;
-            return Err(err);
+    // Read a fixed-size address and its port together, without consuming
+    // any bytes of a pipelined application request.
+    let (host, port) = match header[3] {
+        IPV4 => {
+            let mut bytes = [0; 6];
+            stream.read_exact(&mut bytes).await?;
+            (
+                Host::Ip(Ipv4Addr::new(bytes[0], bytes[1], bytes[2], bytes[3]).into()),
+                u16::from_be_bytes([bytes[4], bytes[5]]),
+            )
         }
-        result => result?,
+        IPV6 => {
+            let mut bytes = [0; 18];
+            stream.read_exact(&mut bytes).await?;
+            let ip: [u8; 16] = bytes[..16].try_into().unwrap();
+            (
+                Host::Ip(Ipv6Addr::from(ip).into()),
+                u16::from_be_bytes([bytes[16], bytes[17]]),
+            )
+        }
+        kind => {
+            let host = match read_address(stream, kind).await {
+                Err(err) if err.kind() == ErrorKind::InvalidData => {
+                    reply(stream, 1).await?;
+                    return Err(err);
+                }
+                result => result?,
+            };
+            (host, stream.read_u16().await?)
+        }
     };
-    let port = stream.read_u16().await?;
     if port == 0 {
         reply(stream, 1).await?;
         return Err(invalid("zero target port"));
@@ -419,7 +449,9 @@ pub(crate) fn command_unsupported(error: &io::Error) -> bool {
 
 #[cfg(target_os = "linux")]
 pub(crate) fn command_rejected(error: &io::Error) -> bool {
-    error.get_ref().is_some_and(|cause| cause.is::<CommandFailure>())
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<CommandFailure>())
 }
 
 async fn command<S: AsyncRead + AsyncWrite + Unpin>(
@@ -590,6 +622,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn fragmented_ip_requests_do_not_consume_pipelined_payload() {
+        for addr in ["192.0.2.7:443", "[2001:db8::7]:443"] {
+            let target = addr.parse::<Target>().unwrap();
+            let mut bytes = vec![5, 1, 0];
+            target.append_address(&mut bytes);
+            bytes.extend_from_slice(b"TLS");
+            let (mut browser, mut inbound) = duplex(1);
+            let client = tokio::spawn(async move {
+                browser.write_all(&[5, 1, 0]).await.unwrap();
+                expect(&mut browser, &[5, 0]).await;
+                browser.write_all(&bytes).await.unwrap();
+            });
+            assert_eq!(request(&mut inbound).await.unwrap().to_string(), addr);
+            expect(&mut inbound, b"TLS").await;
+            client.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn inbound_domain_preserves_payload_until_relay() {
         let (mut browser, mut inbound) = duplex(96);
         let browser_task = tokio::spawn(async move {
@@ -715,7 +766,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn private_or_loopback_udp_relay_uses_selected_landing_when_public_and_preserves_local_fixtures() {
+    async fn private_or_loopback_udp_relay_uses_selected_landing_when_public_and_preserves_local_fixtures()
+     {
         let public_landing: Target = "named-exit.invalid:1080".parse().unwrap();
         for reply_ip in [
             [10, 0, 0, 5],

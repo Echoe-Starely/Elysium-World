@@ -108,6 +108,51 @@ impl CapacityConfig {
     }
 }
 
+// Growing the process descriptor table during accept/connect can stall other
+// workers. Ask Linux for space once, without changing the file limit, binding
+// extra listeners or keeping a block of descriptors open.
+#[cfg(target_os = "linux")]
+impl FlowCapacity {
+    fn tcp_table_slots(&self, limit: libc::rlim_t) -> usize {
+        // A typical forwarded TCP flow owns two sockets. Allow room for the
+        // control and DNS sockets, and cap the hint even for custom capacities.
+        let desired = (self.tcp * 2 + 64).min(16 * 1024);
+        desired.min(usize::try_from(limit).unwrap_or(usize::MAX))
+    }
+
+    pub fn prepare_tcp_table(&self, listener: &impl std::os::fd::AsFd) {
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+
+        let mut limits = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        // SAFETY: limits points to a writable rlimit for this call.
+        if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limits) } != 0 {
+            return;
+        }
+        let slots = self.tcp_table_slots(limits.rlim_cur);
+        if slots <= 64 {
+            return;
+        }
+        // SAFETY: the listener stays borrowed throughout the call. F_DUPFD_CLOEXEC
+        // selects a free descriptor without replacing an existing one.
+        let fd = unsafe {
+            libc::fcntl(
+                listener.as_fd().as_raw_fd(),
+                libc::F_DUPFD_CLOEXEC,
+                (slots - 1) as libc::c_int,
+            )
+        };
+        if fd >= 0 {
+            // SAFETY: fcntl returned a newly owned duplicate. Dropping only
+            // this duplicate leaves the original listener ready for accept.
+            drop(unsafe { OwnedFd::from_raw_fd(fd) });
+        }
+        // If duplication was denied, normal on-demand growth still works.
+    }
+}
+
 #[cfg(target_os = "linux")]
 mod linux {
     use std::fs;
@@ -214,6 +259,21 @@ mod linux {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn descriptor_hint_respects_tcp_capacity_and_soft_limit() {
+        let small = CapacityConfig::default().for_memory(None, None);
+        let max = CapacityConfig {
+            tcp: Some(65_536),
+            ..Default::default()
+        }
+        .for_memory(None, None);
+        assert_eq!(small.tcp_table_slots(libc::RLIM_INFINITY), 576);
+        assert_eq!(small.tcp_table_slots(32), 32);
+        assert_eq!(max.tcp_table_slots(1_024), 1_024);
+        assert_eq!(max.tcp_table_slots(libc::RLIM_INFINITY), 16_384);
+    }
 
     #[test]
     fn memory_tiers_and_config_sources_are_independent() {

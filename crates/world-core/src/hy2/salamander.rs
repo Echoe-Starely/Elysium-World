@@ -8,36 +8,105 @@ use std::{
     task::{Context, Poll, ready},
 };
 
+use super::Options;
 use blake2::{Blake2b, Digest, digest::consts::U32};
+use hy_quinn as quinn;
 use quinn::{
     AsyncUdpSocket, UdpPoller,
     udp::{RecvMeta, Transmit},
 };
-use tokio::{io::ReadBuf, net::UdpSocket};
+use tokio::{io::ReadBuf, net::UdpSocket, time::Instant};
+
+struct Path {
+    next_hop: Instant,
+    current: u16,
+    previous: u16,
+}
 
 const SALT_LEN: usize = 8;
 type KeySeed = Blake2b<U32>;
 
-pub(super) struct Socket {
-    socket: Arc<UdpSocket>,
+enum Carrier {
+    Direct(UdpSocket),
+    #[cfg(world_clients)]
+    Via(super::routed::Queue),
+}
+impl Carrier {
+    async fn writable(&self) -> io::Result<()> {
+        match self {
+            Self::Direct(socket) => socket.writable().await,
+            #[cfg(world_clients)]
+            Self::Via(socket) => socket.writable().await,
+        }
+    }
+    fn try_send_to(&self, data: &[u8], destination: SocketAddr) -> io::Result<usize> {
+        match self {
+            Self::Direct(socket) => socket.try_send_to(data, destination),
+            #[cfg(world_clients)]
+            Self::Via(socket) => socket.try_send_to(data, destination),
+        }
+    }
+    fn poll_recv_from(
+        &self,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<SocketAddr>> {
+        match self {
+            Self::Direct(socket) => socket.poll_recv_from(cx, buf),
+            #[cfg(world_clients)]
+            Self::Via(socket) => socket.poll_recv_from(cx, buf),
+        }
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        match self {
+            Self::Direct(socket) => socket.local_addr(),
+            #[cfg(world_clients)]
+            Self::Via(socket) => Ok(socket.bind),
+        }
+    }
+}
+
+pub(crate) struct Socket {
+    socket: Arc<Carrier>,
     peer: SocketAddr,
-    key_seed: KeySeed,
+    key_seed: Option<KeySeed>,
+    options: Options,
+    path: Mutex<Path>,
     outgoing: Mutex<Vec<u8>>,
     incoming: Mutex<Box<[u8]>>,
 }
 
 impl Socket {
-    pub(super) async fn bind(
+    pub(crate) async fn bind(
         bind: SocketAddr,
         peer: SocketAddr,
-        password: &[u8],
+        password: Option<&str>,
+        options: Options,
+        _endpoint: &crate::dns::provider_hosts::Endpoint,
     ) -> io::Result<Self> {
-        let socket = UdpSocket::bind(bind).await?;
-        socket.connect(peer).await?;
+        #[cfg(world_clients)]
+        let socket = if let Some(via) = &_endpoint.via {
+            Carrier::Via(super::routed::Queue::new(bind, via))
+        } else {
+            Carrier::Direct(UdpSocket::bind(bind).await?)
+        };
+        #[cfg(not(world_clients))]
+        let socket = Carrier::Direct(UdpSocket::bind(bind).await?);
+        let current = options.port(0);
+        let current = if current == 0 { peer.port() } else { current };
+        // Keep Quinn's logical peer unchanged across destination NAT hops.
+        let now = Instant::now();
+        let path = Mutex::new(Path {
+            next_hop: now + options.interval(),
+            current,
+            previous: current,
+        });
         Ok(Self {
             socket: Arc::new(socket),
             peer,
-            key_seed: KeySeed::new().chain_update(password),
+            key_seed: password.map(|p| KeySeed::new().chain_update(p.as_bytes())),
+            options,
+            path,
             outgoing: Mutex::new(Vec::with_capacity(1500)),
             incoming: Mutex::new(vec![0; 65536].into_boxed_slice()),
         })
@@ -59,7 +128,7 @@ fn mask(seed: &KeySeed, salt: &[u8], payload: &mut [u8]) {
 
 // Each Quinn driver can independently register a write waker on Tokio's socket.
 struct WritePoller {
-    socket: Arc<UdpSocket>,
+    socket: Arc<Carrier>,
     waiter: Option<Pin<Box<dyn Future<Output = io::Result<()>> + Send + Sync>>>,
 }
 
@@ -103,14 +172,28 @@ impl AsyncUdpSocket for Socket {
                 "unexpected Salamander destination or UDP segmentation",
             ));
         }
+        let mut state = self.path.lock().unwrap();
+        let now = Instant::now();
+        if now >= state.next_hop && !self.options.ports.is_empty() {
+            state.previous = state.current;
+            state.current = self.options.port(state.current);
+            state.next_hop = now + self.options.interval();
+        }
         let mut wire = self.outgoing.lock().unwrap();
-        wire.clear();
-        let salt = rand::random::<[u8; SALT_LEN]>();
-        wire.extend(salt);
-        wire.extend(transmit.contents);
-        mask(&self.key_seed, &salt, &mut wire[SALT_LEN..]);
-        let written = self.socket.try_send(&wire)?;
-        if written != wire.len() {
+        let payload = if let Some(seed) = &self.key_seed {
+            wire.clear();
+            wire.extend(rand::random::<[u8; SALT_LEN]>());
+            wire.extend(transmit.contents);
+            let (salt, payload) = wire.split_at_mut(SALT_LEN);
+            mask(seed, salt, payload);
+            &wire[..]
+        } else {
+            transmit.contents
+        };
+        let written = self
+            .socket
+            .try_send_to(payload, SocketAddr::new(self.peer.ip(), state.current))?;
+        if written != payload.len() {
             return Err(io::Error::new(
                 io::ErrorKind::WriteZero,
                 "incomplete UDP datagram",
@@ -128,13 +211,29 @@ impl AsyncUdpSocket for Socket {
         let mut storage = self.incoming.lock().unwrap();
         for _ in 0..32 {
             let mut buf = ReadBuf::new(&mut storage);
-            ready!(self.socket.poll_recv(cx, &mut buf))?;
+            let from = ready!(self.socket.poll_recv_from(cx, &mut buf))?;
+            {
+                let path = self.path.lock().unwrap();
+                if from.ip() != self.peer.ip()
+                    || (from.port() != path.current && from.port() != path.previous)
+                {
+                    continue;
+                }
+            }
             let wire = buf.filled_mut();
-            if wire.len() <= SALT_LEN || wire.len() - SALT_LEN > bufs[0].len() {
+            let payload = if let Some(seed) = &self.key_seed {
+                if wire.len() <= SALT_LEN {
+                    continue;
+                }
+                let (salt, payload) = wire.split_at_mut(SALT_LEN);
+                mask(seed, salt, payload);
+                payload
+            } else {
+                wire
+            };
+            if payload.is_empty() || payload.len() > bufs[0].len() {
                 continue;
             }
-            let (salt, payload) = wire.split_at_mut(SALT_LEN);
-            mask(&self.key_seed, salt, payload);
             bufs[0][..payload.len()].copy_from_slice(payload);
             meta[0] = RecvMeta {
                 addr: self.peer,
@@ -151,6 +250,38 @@ impl AsyncUdpSocket for Socket {
 
     fn local_addr(&self) -> io::Result<SocketAddr> {
         self.socket.local_addr()
+    }
+}
+
+// Both Quinn libraries use the same quinn-udp packet metadata, but each
+// defines its own runtime traits. Keep a single send/receive implementation.
+#[cfg(world_clients)]
+impl ::quinn::UdpPoller for WritePoller {
+    fn poll_writable(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        UdpPoller::poll_writable(self, cx)
+    }
+}
+#[cfg(world_clients)]
+impl ::quinn::AsyncUdpSocket for Socket {
+    fn create_io_poller(self: Arc<Self>) -> Pin<Box<dyn ::quinn::UdpPoller>> {
+        Box::pin(WritePoller {
+            socket: self.socket.clone(),
+            waiter: None,
+        })
+    }
+    fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
+        AsyncUdpSocket::try_send(self, transmit)
+    }
+    fn poll_recv(
+        &self,
+        cx: &mut Context<'_>,
+        bufs: &mut [IoSliceMut<'_>],
+        meta: &mut [RecvMeta],
+    ) -> Poll<io::Result<usize>> {
+        AsyncUdpSocket::poll_recv(self, cx, bufs, meta)
+    }
+    fn local_addr(&self) -> io::Result<SocketAddr> {
+        AsyncUdpSocket::local_addr(self)
     }
 }
 

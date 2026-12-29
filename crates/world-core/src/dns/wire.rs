@@ -184,6 +184,16 @@ pub(super) async fn managed_answer(
     policy: Option<&super::Policy>,
     client: Option<std::net::IpAddr>,
 ) -> Option<Vec<u8>> {
+    answer_with_map(Some(map),packet,tcp,policy,client).await
+}
+
+pub(super) async fn answer_with_map(
+    map: Option<&Arc<FakeIp>>,
+    packet: &[u8],
+    tcp: bool,
+    policy: Option<&super::Policy>,
+    client: Option<std::net::IpAddr>,
+) -> Option<Vec<u8>> {
     if packet.len() < 12 {
         return None;
     }
@@ -220,7 +230,7 @@ pub(super) async fn managed_answer(
         && !bad_version
         && !no_ipv6
         && matches!(query.kind,1..=40|42..=63|66..=250|256..=65279)
-        && (policy.real_answer(&query.name) || !matches!(query.kind, 1 | 28))
+        && (map.is_none() || policy.real_answer(&query.name) || !matches!(query.kind, 1 | 28))
     {
         use hickory_proto::{op::Message, rr::RecordType};
         let output = async {
@@ -274,7 +284,7 @@ pub(super) async fn managed_answer(
     {
         REFUSED
     } else {
-        match map.address(query.name, query.kind == 28).await {
+        match map?.address(query.name, query.kind == 28).await {
             Ok(std::net::IpAddr::V4(ip)) => {
                 data.extend_from_slice(&ip.octets());
                 0

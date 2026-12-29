@@ -20,7 +20,7 @@ use sha2::{Digest, Sha256};
 mod connections;
 mod health;
 mod provider_refresh;
-pub(crate) use connections::Connections;
+pub(crate) use connections::{Connections, Registration as ConnectionRegistration};
 pub(crate) use provider_refresh::management_result as provider_refresh_result;
 
 #[derive(Clone, Copy, Default, Deserialize, Serialize, PartialEq, Eq)]

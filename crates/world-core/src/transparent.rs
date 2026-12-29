@@ -41,7 +41,7 @@ pub(crate) fn bind(address: SocketAddr) -> io::Result<TcpListener> {
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
     socket.bind(&address.into())?;
-    socket.listen(256)?;
+    socket.listen(crate::TCP_BACKLOG as i32)?;
     TcpListener::from_std(socket.into())
 }
 

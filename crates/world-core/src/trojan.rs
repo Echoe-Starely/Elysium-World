@@ -15,6 +15,7 @@ pub(crate) struct TrojanFront {
     server_name: ServerName<'static>,
     connector: TlsConnector,
     auth: [u8; 56],
+    carrier: crate::carrier::Carrier,
 }
 
 impl TrojanFront {
@@ -28,6 +29,25 @@ impl TrojanFront {
         password: String,
         ca_pem: Option<String>,
         policy: CertificatePolicy,
+    ) -> io::Result<Self> {
+        Self::configured(
+            server,
+            server_name,
+            password,
+            ca_pem,
+            policy,
+            Default::default(),
+            Vec::new(),
+        )
+    }
+    pub(crate) fn configured(
+        server: String,
+        server_name: String,
+        password: String,
+        ca_pem: Option<String>,
+        policy: CertificatePolicy,
+        carrier: crate::carrier::Carrier,
+        alpn: Vec<Vec<u8>>,
     ) -> io::Result<Self> {
         let peer = server.parse::<Target>()?.to_string();
         let name = if server_name.is_empty() {
@@ -50,7 +70,9 @@ impl TrojanFront {
                 "empty Trojan front credential",
             ));
         }
-        let connector = TlsConnector::from(Arc::new(policy.client_config(ca_pem.as_deref())?));
+        let mut config = policy.client_config(ca_pem.as_deref())?;
+        config.alpn_protocols = alpn;
+        let connector = TlsConnector::from(Arc::new(config));
         let digest = Sha224::digest(password.as_bytes());
         let mut auth = [0u8; 56];
         let hex = b"0123456789abcdef";
@@ -63,6 +85,7 @@ impl TrojanFront {
             server_name,
             connector,
             auth,
+            carrier,
         })
     }
 
@@ -78,7 +101,11 @@ impl TrojanFront {
         crate::timing::front_reuse(false);
         crate::timing::stage("front-dns");
         let peers = self.peer.resolve().await?;
-        let mut stream = crate::front_dial::tls(peers, &self.connector, &self.server_name).await?;
+        let tls = self
+            .peer
+            .stream(peers, Some((&self.connector, &self.server_name)))
+            .await?;
+        let mut stream = self.carrier.open(tls).await?;
         crate::timing::stage("trojan-command");
         let mut request = Vec::with_capacity(self.auth.len() + 2 + 1 + 257 + 4);
         request.extend_from_slice(&self.auth);
@@ -90,6 +117,6 @@ impl TrojanFront {
         // protocols whose first application bytes come from the destination (e.g. SMTP).
         stream.write_all(&request).await?;
         stream.flush().await?;
-        Ok(Box::new(stream))
+        Ok(stream)
     }
 }

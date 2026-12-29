@@ -135,7 +135,7 @@ async fn socks_rule_reject_keeps_the_denial_reply_out_of_transport_failures() {
     for host in ["blocked.example", "blocked.example", "192.0.2.8", "2001:db8::9"] {
         let target = Target::new(host, 443).unwrap();
         let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
-        let (accepted, _) = listener.accept().await.unwrap();
+        let accepted = listener.accept().await.unwrap();
         let (served, ()) = tokio::join!(crate::serve_client(&run, accepted, crate::Ingress::Socks, None), async {
             let mut command = vec![5, 1, 0, 5, 1, 0];
             target.append_address(&mut command);

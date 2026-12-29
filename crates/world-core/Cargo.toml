@@ -4,14 +4,40 @@ version = "0.1.0"
 edition = "2024"
 publish = false
 
+[features]
+native-clients = ["tokio/signal"]
+
 [dependencies]
+aes = "0.9"
+argon2 = {version="0.5",default-features=false,features=["alloc"]}
+cfb-mode = "0.9"
+chacha20 = { version = "0.10", features = ["legacy"] }
+adler2 = "2"
+subtle = "2"
+crc32fast = "1"
+ctr = "0.10"
+hmac = "0.13"
+md5-modern = { package = "md-5", version = "0.11" }
+ring = "0.17"
+rc4 = "0.2"
+sha1 = "0.11"
+blake3 = "1"
+# The pinned Quinn family exposes per-packet loss and ACK batch callbacks.
+quinn-proto = { package = "xray-quinn-proto", git = "https://github.com/aimalygin/xray-rust", rev = "111e823f06399a72628cd4ba8680ec05d5ff7c4f", default-features = false }
+hy-quinn = { package = "xray-quinn", git = "https://github.com/aimalygin/xray-rust", rev = "111e823f06399a72628cd4ba8680ec05d5ff7c4f", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+hy-rustls = { package = "shaped-rustls", version = "=0.23.4600", default-features = false, features = ["ring", "std"] }
+meow-transport = { version = "=0.33.3", default-features = false, features = ["shadow-tls", "restls", "jls"] }
+mirage-awgtun = { version = "=0.12.0", default-features = false }
+zeroize = "1"
 base64 = "0.22"
 blake2 = "0.10"
 bytes = "1"
 futures-util = { version = "0.3", features = ["sink"] }
 elysium-world = { path = "../elysium-world" }
-h3 = "0.0.8"
-h3-quinn = { version = "0.0.10", default-features = false }
+h2 = "0.4"
+prost = "0.14"
+h3 = { package = "xray-h3", git = "https://github.com/aimalygin/xray-rust", rev = "111e823f06399a72628cd4ba8680ec05d5ff7c4f" }
+h3-quinn = { package = "xray-h3-quinn", git = "https://github.com/aimalygin/xray-rust", rev = "111e823f06399a72628cd4ba8680ec05d5ff7c4f", default-features = false }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1"] }
@@ -32,6 +58,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tokio-tungstenite = { version = "0.28", default-features = false, features = ["handshake"] }
 uuid = "1"
 webpki-roots = "1"
+xray-wireguard = { git = "https://github.com/aimalygin/xray-rust", rev = "111e823f06399a72628cd4ba8680ec05d5ff7c4f" }
 xray-transport = { git = "https://github.com/aimalygin/xray-rust", rev = "111e823f06399a72628cd4ba8680ec05d5ff7c4f" }
 xray-proxy = { git = "https://github.com/aimalygin/xray-rust", rev = "111e823f06399a72628cd4ba8680ec05d5ff7c4f" }
 xray-routing = { git = "https://github.com/aimalygin/xray-rust", rev = "111e823f06399a72628cd4ba8680ec05d5ff7c4f" }
@@ -42,12 +69,18 @@ libc = "0.2"
 nix = { version = "0.31", features = ["net", "uio"] }
 socket2 = { version = "0.6", features = ["all"] }
 
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+
 [dev-dependencies]
-h2 = "0.4"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 tokio = { version = "1", features = ["test-util"] }
 
 [workspace]
+exclude = ["vendor/quinn-proto"]
+
+[patch."https://github.com/aimalygin/xray-rust"]
+xray-quinn-proto = { path = "vendor/quinn-proto" }
 
 [[example]]
 name = "world-core-h3-origin"

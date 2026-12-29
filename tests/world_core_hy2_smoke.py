@@ -234,6 +234,10 @@ async def child(exe, args, directory, name, ready_port):
 
 async def request(proxy_port, origin_port, host=LOOPBACK):
     reader, writer = await asyncio.open_connection(LOOPBACK, proxy_port)
+    return await negotiate(reader, writer, origin_port, host)
+
+
+async def negotiate(reader, writer, origin_port, host):
     try:
         writer.write(bytes.fromhex("050100"))
         if await reader.readexactly(2) != bytes.fromhex("0500"):

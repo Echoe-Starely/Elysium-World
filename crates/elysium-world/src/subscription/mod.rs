@@ -208,10 +208,9 @@ impl Catalog {
             || !doc["proxies"].as_array().is_some_and(|nodes| {
                 !nodes.is_empty()
                     && nodes.len() <= MAX_NODE_ENTRIES
-                    && nodes.iter().all(|node| {
-                        node["name"].as_str().is_some_and(|s| !s.is_empty())
-                            && node["type"].is_string()
-                    })
+                    && nodes
+                        .iter()
+                        .any(|node| named(node) && node["type"].is_string())
             })
         {
             return Err(ImportError::new(ImportErrorCode::InvalidProvider));
@@ -281,8 +280,20 @@ impl Catalog {
             .trim();
         Self::provider_requests(bytes)?;
         let (mut document, json) = parse_document(text)?;
+        let routing = group_member_budget.is_some();
+        if routing && let Some(list) = document.get_mut("proxies").and_then(Value::as_array_mut) {
+            if list.len() > MAX_NODE_ENTRIES {
+                return Err(ImportError::new(ImportErrorCode::TooManyEntries));
+            }
+            list.retain(named);
+        }
         let top_level_count = document["proxies"].as_array().map_or(0, Vec::len);
-        let mut expansion = providers::expand(&mut document, resolved, pending)?;
+        let mut expansion = providers::expand(&mut document, resolved, pending, routing)?;
+        if routing && let Some(list) = document.get_mut("proxies").and_then(Value::as_array_mut) {
+            for entry in list {
+                normalize_node(entry);
+            }
+        }
         let root = document
             .as_object()
             .ok_or_else(|| ImportError::new(ImportErrorCode::UnknownFormat))?;
@@ -310,6 +321,27 @@ impl Catalog {
             entry
                 .as_object()
                 .ok_or_else(|| ImportError::node(index, collection))?;
+            // Leave invalid rows in the routing document for per-node diagnostics.
+            // Never create a usable endpoint or a catalog identity from a broken row.
+            let kind = entry["type"].as_str().unwrap_or_default();
+            let logical = dialect == Dialect::Mihomo && matches!(kind,
+                "direct" | "dns" | "reject" | "rematch" | "tailscale" | "zerotier" | "easytier");
+            let node_port = entry[port_field].as_u64().or_else(|| {
+                if kind != "mieru" || entry.get(port_field).is_some() { return None; }
+                entry["port-range"].as_str()?.split('-').next()?.parse().ok()
+            });
+            if routing
+                && dialect == Dialect::Mihomo
+                && !logical
+                && (required_text(entry, "type", index).is_err()
+                    || required_text(entry, "server", index).is_err()
+                    || entry["server"]
+                        .as_str()
+                        .is_some_and(|s| s.chars().any(char::is_whitespace))
+                    || !matches!(node_port, Some(1..=65535)))
+            {
+                continue;
+            }
             let protocol = required_text(entry, "type", index)?;
             if dialect == Dialect::SingBox
                 && matches!(
@@ -321,15 +353,16 @@ impl Catalog {
                 continue;
             }
             let name = required_text(entry, name_field, index)?;
-            let server = required_text(entry, "server", index)?;
+            // Logical outbounds have no network endpoint. The catalog uses
+            // empty/zero only for display, never as an address to dial.
+            let server = if logical { "" } else { required_text(entry, "server", index)? };
             if server.chars().any(|c| c.is_whitespace() || c.is_control()) {
                 return Err(ImportError::node(index, "server"));
             }
-            let port = entry[port_field]
-                .as_u64()
+            let port = if logical { 0 } else { node_port
                 .and_then(|p| u16::try_from(p).ok())
                 .filter(|p| *p != 0)
-                .ok_or_else(|| ImportError::node(index, port_field))?;
+                .ok_or_else(|| ImportError::node(index, port_field))? };
             // serde_json's default map is ordered. Every connection field,
             // including unknown options, participates in the identity.
             let id = node_identity(entry, collection, name_field)?;
@@ -457,6 +490,89 @@ impl Catalog {
     }
 }
 
+pub(crate) fn named(entry: &Value) -> bool {
+    entry["name"]
+        .as_str()
+        .is_some_and(|n| !n.trim().is_empty() && n.len() <= 256 && !n.chars().any(char::is_control))
+}
+
+fn normalize_node(entry: &mut Value) {
+    let Some(map) = entry.as_object_mut() else {
+        return;
+    };
+    if let Some(protocol) = map.get("type").and_then(Value::as_str) {
+        let kind = protocol.trim().to_ascii_lowercase();
+        let kind = match kind.as_str() {
+            "shadowsocks" => "ss",
+            "shadowsocksr" | "shadowsocks-r" => "ssr",
+            "wg" => "wireguard",
+            "hy2" | "hysteria-2" => "hysteria2",
+            other => other,
+        };
+        map.insert("type".into(), kind.into());
+        if kind == "wireguard"
+            && let Some(peers) = map.get_mut("peers").and_then(Value::as_array_mut)
+        {
+            for p in peers.iter_mut() {
+                if let Some(port) = p["port"].as_str().and_then(|s| s.parse::<u16>().ok()) {
+                    p["port"] = port.into();
+                }
+            }
+            // The catalog identifies an interface by its first peer. Keep the
+            // complete list in the node identity and validate all of it at dial time.
+            if let Some(first) = peers.first() {
+                let (server, port) = (first["server"].clone(), first["port"].clone());
+                map.entry("server").or_insert(server);
+                map.entry("port").or_insert(port);
+            }
+        }
+        if matches!(kind, "hysteria2" | "hysteria") {
+            if kind == "hysteria2" {
+            for (legacy, key) in [
+                ("mport", "ports"),
+                ("auth", "password"),
+                ("obfs_password", "obfs-password"),
+                ("hopInterval", "hop-interval"),
+            ] {
+                if let Some(v) = map.remove(legacy) {
+                    if map.get(key).is_some_and(|orig| orig != &v) {
+                        map.insert(legacy.into(), v);
+                    } else {
+                        map.insert(key.into(), v);
+                    }
+                }
+            }
+            }
+            if !map.contains_key("port")
+                && let Some(s) = map.get("ports").and_then(Value::as_str)
+            {
+                if let Some(n) = s
+                    .split(['-', ':', ',', '/'])
+                    .next()
+                    .and_then(|v| v.trim().parse::<u16>().ok())
+                {
+                    map.insert("port".into(), n.into());
+                }
+            }
+        }
+    }
+    for key in ["port", "alterId", "version"] {
+        if let Some(n) = map
+            .get(key)
+            .and_then(Value::as_str)
+            .and_then(|v| v.parse::<u16>().ok())
+        {
+            map.insert(key.into(), n.into());
+        }
+    }
+    if let Some(v) = map.get("alpn").and_then(Value::as_str) {
+        map.insert(
+            "alpn".into(),
+            Value::Array(v.split(',').map(|a| a.trim().into()).collect()),
+        );
+    }
+}
+
 fn node_identity(entry: &Value, collection: &str, name_field: &str) -> Result<NodeId, ImportError> {
     let object = entry
         .as_object()
@@ -482,6 +598,11 @@ fn required_text<'a>(
 }
 
 fn parse_document(text: &str) -> Result<(Value, bool), ImportError> {
+    if let Some(document) = crate::share::parse(text) {
+        return document
+            .map(|v| (v, false))
+            .ok_or_else(|| ImportError::new(ImportErrorCode::RejectedDocument));
+    }
     if text.starts_with('<') || text.is_empty() {
         return Err(ImportError::new(ImportErrorCode::UnknownFormat));
     }

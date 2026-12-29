@@ -1,12 +1,13 @@
 use super::*;
 use serde_json::{Value, json};
-mod route_dns;
 mod provider_hosts;
+mod route_dns;
 
 /// Exercise the materialized Elysium-01 rule order and the shipped China datasets.
-/// The prepared release fixture resolves the listed names to a private test origin.
+/// world_core_tcp_policy_dns.py hosts the echo service in a separate namespace.
+/// Managed resolution rejects loopback and local links even for explicit hosts.
 #[tokio::test]
-#[ignore = "requires WORLD_DOMESTIC_BOOT with offline rule resources and loopback-only hosts"]
+#[ignore = "requires WORLD_DOMESTIC_BOOT and world_core_tcp_policy_dns.py --domestic-tests"]
 async fn domestic_site_uses_direct_while_overseas_destinations_keep_the_landing() {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let path = std::path::PathBuf::from(std::env::var_os("WORLD_DOMESTIC_BOOT").unwrap());
@@ -23,8 +24,10 @@ async fn domestic_site_uses_direct_while_overseas_destinations_keep_the_landing(
     let (_, profile) = Profile::compile(inputs, &choices, source, base, None)
         .await
         .unwrap();
-    let local = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let port = local.local_addr().unwrap().port();
+    let origin: std::net::SocketAddr = std::env::var("WORLD_DOMESTIC_ORIGIN")
+        .unwrap()
+        .parse()
+        .unwrap();
     for domain in [
         "www.bilibili.com",
         "api.bilibili.com",
@@ -36,7 +39,7 @@ async fn domestic_site_uses_direct_while_overseas_destinations_keep_the_landing(
         "api.biliapi.net",
         "b23.tv",
     ] {
-        let target = Target::new(domain, port).unwrap();
+        let target = Target::new(domain, origin.port()).unwrap();
         let (policy, route) = profile.decision(&target);
         assert_eq!(policy, "DIRECT", "{domain}");
         assert!(matches!(route, Route::Direct));
@@ -44,7 +47,12 @@ async fn domestic_site_uses_direct_while_overseas_destinations_keep_the_landing(
             .graph
             .rules
             .iter()
-            .position(|rule| matches!(rule.matcher.test(&target, None, ProcessOrigin::LanClient), Match::Yes))
+            .position(|rule| {
+                matches!(
+                    rule.matcher.test(&target, None, ProcessOrigin::LanClient),
+                    Match::Yes
+                )
+            })
             .unwrap();
         println!("{domain} -> {}", profile.rules()[first]);
         let local_dns = profile.dns().unwrap();
@@ -52,16 +60,15 @@ async fn domestic_site_uses_direct_while_overseas_destinations_keep_the_landing(
             .resolve(crate::dns::Purpose::Direct, &target)
             .await
             .unwrap();
-        assert_eq!(addresses, [local.local_addr().unwrap()]);
+        assert_eq!(addresses, [origin]);
         let exchange = async {
             let mut stream = crate::open_route(route, &target)
                 .await
                 .map_err(|e| e.kind)
                 .unwrap();
             stream.write_all(b"ping").await.unwrap();
-            let (mut received, _) = local.accept().await.unwrap();
             let mut payload = [0; 4];
-            received.read_exact(&mut payload).await.unwrap();
+            stream.read_exact(&mut payload).await.unwrap();
             assert_eq!(&payload, b"ping");
         };
         crate::dns::scope(
@@ -113,6 +120,59 @@ fn compile(value: &Value, choices: &BTreeMap<String, String>) -> io::Result<Prof
 }
 
 #[test]
+fn rematch_cycles_fail_closed_and_unknown_tables_fail_at_compile_time() {
+    let mut doc = json!({
+        "proxies": [{"name":"loop", "type":"rematch", "target-rematch-name":"again"}],
+        "rules":["DOMAIN,example.test,loop", "MATCH,DIRECT"]
+    });
+    let choices = BTreeMap::new();
+    let profile = compile(&doc, &choices).unwrap();
+    let target = Target::new("example.test", 80).unwrap();
+    assert!(matches!(profile.decision(&target).1, Route::Reject));
+    doc["proxies"][0]["target-sub-rule"] = json!("absent");
+    assert!(compile(&doc, &choices).is_err());
+}
+
+#[cfg(world_clients)]
+#[test]
+fn vmess_http_allows_multiple_header_values_without_control_characters() {
+    use crate::clients::Settings;
+    let mut node = json!({"type":"vmess","name":"test","server":"peer.test","port":443,
+        "uuid":"2dbe67b1-44e8-40a9-b45c-c3415954e91b","alterId":0,"cipher":"auto",
+        "network":"http","http-opts":{"headers":{"Host":["a.test", "b.test"]}}});
+    assert!(Settings::parse(&node, false).is_some());
+    node["http-opts"]["headers"]["Host"][1] = json!("b.test\r\n");
+    assert!(Settings::parse(&node, false).is_none());
+}
+
+#[cfg(world_clients)]
+#[test]
+fn library_clients_require_inline_credentials_and_local_mesh_configuration() {
+    use crate::clients::Settings;
+    let mut ssh = json!({"type":"ssh", "name":"node", "server":"peer.test",
+        "port":22, "username":"admin", "password":"test"});
+    assert!(Settings::parse(&ssh, true).is_none());
+    ssh["host-key"] = json!(["test-key"]);
+    ssh["private-key"] = json!("/tmp/from-subscription");
+    assert!(Settings::parse(&ssh, true).is_none());
+    assert!(Settings::parse(&ssh, false).is_none());
+    let mesh = json!({"type":"tailscale", "name":"test", "state-dir":"mesh"});
+    assert!(Settings::parse(&mesh, false).is_none());
+    let mut node = json!({"type":"gost-relay", "name":"node", "server":"peer.test",
+        "port":443, "username":"user", "password":"test", "udp":true});
+    assert!(Settings::parse(&node, false).is_some());
+    node["ip-version"] = json!("ipv4-prefer");
+    assert!(Settings::parse(&node, false).is_some());
+    node["ip-version"] = json!("invalid");
+    assert!(Settings::parse(&node, false).is_none());
+    node["ip-version"] = json!("dual");
+    node["routing-mark"] = json!(1);
+    assert!(Settings::parse(&node, false).is_none());
+    node["udp"] = json!("true");
+    assert!(Settings::parse(&node, true).is_none());
+}
+
+#[test]
 fn private_direct_requires_the_winning_local_private_cidr() {
     let compile_rules = |rules: Value, local| {
         let doc = json!({"proxies": [{"name":"unused", "type":"trojan",
@@ -135,13 +195,21 @@ fn private_direct_requires_the_winning_local_private_cidr() {
         assert!(allows(&local, target));
         assert!(!allows(&remote, target));
     }
-    for target in ["10.73.2.16:443", "a.example:443", "127.0.0.1:443", "[fdfe:dcba:9876::2]:443"] {
+    for target in [
+        "10.73.2.16:443",
+        "a.example:443",
+        "127.0.0.1:443",
+        "[fdfe:dcba:9876::2]:443",
+    ] {
         assert!(!allows(&local, target));
     }
-    let denied = compile_rules(json!([
-        "IP-CIDR,10.73.2.15/32,REJECT,no-resolve",
-        "IP-CIDR,10.73.2.15/32,DIRECT,no-resolve"
-    ]), true);
+    let denied = compile_rules(
+        json!([
+            "IP-CIDR,10.73.2.15/32,REJECT,no-resolve",
+            "IP-CIDR,10.73.2.15/32,DIRECT,no-resolve"
+        ]),
+        true,
+    );
     let broad = compile_rules(json!(["IP-CIDR,0.0.0.0/0,DIRECT"]), true);
     assert!(!allows(&denied, "10.73.2.15:443"));
     assert!(!allows(&broad, "10.73.2.15:443"));
@@ -162,23 +230,49 @@ fn retired_desktop_front_key_loads_but_never_routes() {
         Profile::from_graph(Arc::new(graph), &BTreeMap::new(), None).unwrap()
     };
     // The retired key keeps remote and local profiles loading.
-    assert!(compile(&doc, &BTreeMap::new()).is_ok(), "remote profile with the retired key loads");
+    assert!(
+        compile(&doc, &BTreeMap::new()).is_ok(),
+        "remote profile with the retired key loads"
+    );
     assert!(local.desktop_front(client, &front, None, false).is_none());
-    assert!(local.desktop_front(client, &front, Some(literal_ip), false).is_none());
+    assert!(
+        local
+            .desktop_front(client, &front, Some(literal_ip), false)
+            .is_none()
+    );
     assert!(local.desktop_front(client, &front, None, true).is_none());
     let literal: Target = "203.0.113.4:443".parse().unwrap();
-    assert!(local.desktop_front(client, &literal, literal.ip(), false).is_none());
+    assert!(
+        local
+            .desktop_front(client, &literal, literal.ip(), false)
+            .is_none()
+    );
     assert!(local.desktop_alias(client, &front).is_none());
 }
 
 #[test]
 fn original_landing_preconnect_switch_is_opt_in_and_version_scoped() {
     let mut value = sample();
-    assert!(compile(&value, &BTreeMap::new()).unwrap().standby().is_none());
+    assert!(
+        compile(&value, &BTreeMap::new())
+            .unwrap()
+            .standby()
+            .is_none()
+    );
     value["elysium-anytls-preconnect"] = true.into();
-    assert!(compile(&value, &BTreeMap::new()).unwrap().standby().is_none());
+    assert!(
+        compile(&value, &BTreeMap::new())
+            .unwrap()
+            .standby()
+            .is_none()
+    );
     value["elysium-socks5-preconnect"] = false.into();
-    assert!(compile(&value, &BTreeMap::new()).unwrap().standby().is_none());
+    assert!(
+        compile(&value, &BTreeMap::new())
+            .unwrap()
+            .standby()
+            .is_none()
+    );
     value["elysium-socks5-preconnect"] = true.into();
     value["elysium-anytls-preconnect"] = false.into();
     let current = compile(&value, &BTreeMap::new()).unwrap();
@@ -192,6 +286,75 @@ fn original_landing_preconnect_switch_is_opt_in_and_version_scoped() {
     value["elysium-socks5-preconnect"] = true.into();
     value["elysium-anytls-preconnect"] = "yes".into();
     assert!(compile(&value, &BTreeMap::new()).is_err());
+}
+
+#[cfg(world_clients)]
+#[test]
+fn chained_nodes_follow_selection_without_ever_falling_back_to_direct() {
+    let target: Target = "example.invalid:443".parse().unwrap();
+    let mut config = json!({"proxies":[
+        {"name":"First","type":"http","server":"a.invalid","port":80},
+        {"name":"Other","type":"socks5","server":"b.invalid","port":1080,"udp":true},
+        {"name":"Relay","type":"ss","cipher":"aes-128-gcm","password":"test","server":"c.invalid","port":6443,"udp":true,"dialer-proxy":"Ingress"},
+        {"name":"Exit","type":"ss","cipher":"aes-128-gcm","password":"test","server":"d.invalid","port":443,"udp":true,"dialer-proxy":"Relay"}
+    ],"proxy-groups":[{"name":"Ingress","type":"select","proxies":["First","Other","DIRECT","Exit"]}],"rules":["MATCH,Exit"]});
+    let first = compile(&config, &BTreeMap::new()).unwrap();
+    assert_eq!(first.chain("Exit"), ["Exit", "Relay", "Ingress", "First"]);
+    assert!(matches!(
+        first.route(&target),
+        Route::Proxy { udp: false, .. }
+    ));
+    assert!(first.nodes()["Exit"].get("desktopFront").is_none());
+    assert!(first.select("Ingress", "DIRECT").is_err());
+    assert!(first.select("Ingress", "Exit").is_err());
+    let other = first.select("Ingress", "Other").unwrap();
+    assert!(matches!(
+        other.route(&target),
+        Route::Proxy { udp: true, .. }
+    ));
+    assert!(!first.route(&target).same(other.route(&target)));
+    assert_eq!(first.chain("Exit")[3], "First");
+
+    let ss = config["proxies"][3].clone();
+    config["proxies"][3] = json!({"name":"Exit","type":"hysteria2","server":"d.invalid","port":443,"password":"test","dialer-proxy":"Relay"});
+    assert!(compile(&config, &BTreeMap::new()).is_err());
+    assert!(
+        compile(
+            &config,
+            &BTreeMap::from([("Ingress".into(), "Other".into())])
+        )
+        .is_ok()
+    );
+    config["proxies"][3] = ss;
+    config["rules"] = json!(["MATCH,DIRECT"]);
+    for via in ["missing", "DIRECT", "REJECT", "Exit", "Relay"] {
+        config["proxies"][2]["dialer-proxy"] = json!(via);
+        assert!(compile(&config, &BTreeMap::new()).is_err(), "{via}");
+    }
+}
+
+#[cfg(world_clients)]
+#[test]
+fn chaining_depth_limit_includes_already_resolved_predecessors() {
+    let mut nodes = vec![];
+    for n in 0..33 {
+        let mut node = json!({"name":format!("n{n:02}"),"type":"ss","server":"a.invalid",
+            "port":443,"cipher":"aes-128-gcm","password":"test"});
+        if n > 0 {
+            node["dialer-proxy"] = json!(format!("n{:02}", n - 1));
+        }
+        nodes.push(node);
+    }
+    let mut config = json!({"proxies":nodes,"rules":["MATCH,n31"]});
+    assert!(compile(&config, &BTreeMap::new()).is_err());
+    config["proxies"].as_array_mut().unwrap().pop();
+    assert_eq!(
+        compile(&config, &BTreeMap::new())
+            .unwrap()
+            .chain("n31")
+            .len(),
+        32
+    );
 }
 
 #[test]
@@ -263,7 +426,10 @@ fn refresh_refuses_removed_selection_and_unsupported_protection() {
     let mut insecure = sample();
     insecure["proxy-providers"]["airport"]["payload"][0]["type"] = "anytls".into();
     insecure["proxy-providers"]["airport"]["payload"][0]["skip-cert-verify"] = true.into();
-    assert!(compile(&insecure, &BTreeMap::new()).is_err());
+    let initial = compile(&insecure, &BTreeMap::new()).unwrap();
+    assert_eq!(initial.selections()["机场"], "B");
+    assert!(initial.select("机场", "A").is_err());
+    assert!(compile(&insecure, &BTreeMap::from([("机场".into(), "A".into())])).is_err());
     for via in ["missing", "", "DIRECT", "REJECT", "落地ip"] {
         let mut value = sample();
         value["proxies"][0]["dialer-proxy"] = via.into();
@@ -399,11 +565,17 @@ fn telegram_rule_fragment_routes_official_addresses_without_widening_other_rules
     for rule in ranges {
         let net: ipnet::IpNet = rule.split(',').nth(1).unwrap().parse().unwrap();
         let target = Target::new(&net.network().to_string(), 443).unwrap();
-        assert!(matches!(profile.decision(&target), ("全部", Route::Proxy { .. })), "{rule}");
+        assert!(
+            matches!(profile.decision(&target), ("全部", Route::Proxy { .. })),
+            "{rule}"
+        );
     }
     let denied = Target::new("blocked.example", 443).unwrap();
     let telegram_ip = "149.154.167.51".parse().unwrap();
-    assert!(matches!(profile.decision_with_address(&denied, Some(telegram_ip)), ("REJECT", Route::Reject)));
+    assert!(matches!(
+        profile.decision_with_address(&denied, Some(telegram_ip)),
+        ("REJECT", Route::Reject)
+    ));
     for host in ["1.1.1.1", "2606:4700:4700::1111"] {
         let unrelated = Target::new(host, 443).unwrap();
         assert!(matches!(profile.route(&unrelated), Route::Reject));
@@ -412,23 +584,56 @@ fn telegram_rule_fragment_routes_official_addresses_without_widening_other_rules
 
 #[test]
 fn process_rules_keep_fallback_order_for_lan_and_guard_unattributed_local_requests() {
-    let mut doc=sample();
-    doc["rules"]=json!(["DOMAIN,first.example,DIRECT","PROCESS-NAME,com.client.app,REJECT",
-        "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve","DOMAIN,after.example,Proxies","MATCH,DIRECT"]);
-    let profile=compile(&doc,&BTreeMap::new()).unwrap();
-    let first="first.example:443".parse().unwrap();
-    let after="after.example:443".parse().unwrap();
-    let ip="192.0.2.45:443".parse::<Target>().unwrap();
-    for source in [ProcessOrigin::LanClient,ProcessOrigin::Unattributed] {
-        assert_eq!(profile.decision_from(&first,None,source).0,"DIRECT");
+    let mut doc = sample();
+    doc["rules"] = json!([
+        "DOMAIN,first.example,DIRECT",
+        "PROCESS-NAME,com.client.app,REJECT",
+        "IP-CIDR,192.0.2.0/24,DIRECT,no-resolve",
+        "DOMAIN,after.example,Proxies",
+        "MATCH,DIRECT"
+    ]);
+    let profile = compile(&doc, &BTreeMap::new()).unwrap();
+    let first = "first.example:443".parse().unwrap();
+    let after = "after.example:443".parse().unwrap();
+    let ip = "192.0.2.45:443".parse::<Target>().unwrap();
+    for source in [ProcessOrigin::LanClient, ProcessOrigin::Unattributed] {
+        assert_eq!(profile.decision_from(&first, None, source).0, "DIRECT");
     }
-    assert_eq!(profile.decision_from(&after,Some("1.1.1.1".parse().unwrap()),ProcessOrigin::LanClient).0,"Proxies");
-    assert_eq!(profile.decision_from(&ip,ip.ip(),ProcessOrigin::LanClient).0,"DIRECT");
-    assert_eq!(profile.decision_from(&after,None,ProcessOrigin::Unattributed).0,"REJECT");
-    assert_eq!(profile.decision_from(&ip,ip.ip(),ProcessOrigin::Unattributed).0,"REJECT");
-    doc["rules"]=json!(["PROCESS-NAME,com.client.app,DIRECT","MATCH,DIRECT"]);
-    let same=compile(&doc,&BTreeMap::new()).unwrap();
-    assert_eq!(same.decision_from(&after,None,ProcessOrigin::Unattributed).0,"DIRECT");
+    assert_eq!(
+        profile
+            .decision_from(
+                &after,
+                Some("1.1.1.1".parse().unwrap()),
+                ProcessOrigin::LanClient
+            )
+            .0,
+        "Proxies"
+    );
+    assert_eq!(
+        profile
+            .decision_from(&ip, ip.ip(), ProcessOrigin::LanClient)
+            .0,
+        "DIRECT"
+    );
+    assert_eq!(
+        profile
+            .decision_from(&after, None, ProcessOrigin::Unattributed)
+            .0,
+        "REJECT"
+    );
+    assert_eq!(
+        profile
+            .decision_from(&ip, ip.ip(), ProcessOrigin::Unattributed)
+            .0,
+        "REJECT"
+    );
+    doc["rules"] = json!(["PROCESS-NAME,com.client.app,DIRECT", "MATCH,DIRECT"]);
+    let same = compile(&doc, &BTreeMap::new()).unwrap();
+    assert_eq!(
+        same.decision_from(&after, None, ProcessOrigin::Unattributed)
+            .0,
+        "DIRECT"
+    );
 }
 
 #[test]
@@ -586,11 +791,19 @@ fn anytls_subscription_preserves_required_client_fingerprint_in_capability_statu
     node["min-idle-session"] = json!(0);
     node["client-fingerprint"] = json!("chrome");
     let parsed = compile(&profile, &BTreeMap::new()).unwrap();
-    assert_eq!(
-        parsed.nodes()["B"]["unsupportedReason"],
-        "tls_client_fingerprint"
-    );
-    assert!(parsed.select("机场", "B").is_err());
+    #[cfg(world_clients)]
+    {
+        assert_eq!(parsed.nodes()["B"]["supported"], true);
+        assert!(parsed.select("机场", "B").is_ok());
+    }
+    #[cfg(not(world_clients))]
+    {
+        assert_eq!(
+            parsed.nodes()["B"]["unsupportedReason"],
+            "tls_client_fingerprint"
+        );
+        assert!(parsed.select("机场", "B").is_err());
+    }
     profile["proxy-providers"]["airport"]["payload"][1]["client-fingerprint"] = json!("none");
     let parsed = compile(&profile, &BTreeMap::new()).unwrap();
     assert_eq!(parsed.nodes()["B"]["supported"], true);
@@ -682,7 +895,7 @@ fn removed_probe_winner_is_replaced_without_changing_manual_selections() {
 #[test]
 fn unusable_subscription_cannot_hide_behind_an_automatic_group_but_direct_rules_remain_valid() {
     let nodes = json!([{"type":"anytls","name":"needs-browser","server":"front.invalid","port":443,
-        "password":"fixture","client-fingerprint":"chrome","alpn":["h2"]}]);
+        "password":"fixture","client-fingerprint":"unknown-browser","alpn":["h2"]}]);
     let mut doc = json!({"proxies":nodes,
         "proxy-groups":[{"name":"Auto","type":"fallback","proxies":["needs-browser"]},
         {"name":"All","type":"select","proxies":["Auto","DIRECT"]}],"rules":["MATCH,All"]});
@@ -692,4 +905,125 @@ fn unusable_subscription_cannot_hide_behind_an_automatic_group_but_direct_rules_
     );
     doc["rules"] = json!(["MATCH,DIRECT"]);
     assert!(compile(&doc, &BTreeMap::new()).is_ok());
+}
+
+#[test]
+fn routing_isolates_malformed_nodes_and_keeps_explicit_choices() {
+    let compile = |doc: &Value, choices: &BTreeMap<String, String>| -> io::Result<Profile> {
+        let catalog = Catalog::parse_for_routing(&serde_json::to_vec(doc)?, &BTreeMap::new())
+            .map_err(io::Error::other)?;
+        Profile::from_graph(Arc::new(Graph::compile(catalog)?), choices, None)
+    };
+    let mut doc = json!({
+        "proxies":[null, {},{"name":"Bad","type":"hy2","server":"example.invalid","port":"oops"},
+            {"name":"Conflict","type":"HY2","server":"example.invalid","port":443,"auth":"a","password":"b"},
+            {"name":"Good","type":"Hy2","server":"example.invalid","mport":"24443-24444","hopInterval":"1-3",
+             "auth":"a","alpn":"h3","obfs":"salamander","obfs_password":"test","up":"20 Mbps","down":10}],
+        "proxy-groups":[{"name":"Entry","type":"select","proxies":["Bad","DIRECT","REJECT","Servers"]},
+                        {"name":"Servers","type":"select","proxies":["Conflict","Good"]}],
+        "rules":["MATCH,Entry"]
+    });
+    let profile = compile(&doc, &BTreeMap::new()).unwrap();
+    assert_eq!(profile.selections()["Entry"], "Servers");
+    assert_eq!(profile.selections()["Servers"], "Good");
+    assert_eq!(profile.nodes()["Good"]["type"], "hysteria2");
+    assert_eq!(profile.nodes()["Good"]["udp"], true);
+    for (group, name) in [("Entry", "Bad"), ("Servers", "Conflict")] {
+        assert_eq!(profile.nodes()[name]["supported"], false);
+        assert!(profile.select(group, name).is_err());
+        assert!(compile(&doc, &BTreeMap::from([(group.into(), name.into())])).is_err());
+    }
+    // A fixed exit must never lose its dialer or silently fall back to a front.
+    doc["proxies"][2]["dialer-proxy"] = json!("Servers");
+    assert!(compile(&doc, &BTreeMap::new()).is_err());
+    doc["proxy-groups"][0]["proxies"] = json!(["Conflict", "DIRECT", "REJECT"]);
+    assert!(compile(&doc, &BTreeMap::new()).is_err());
+}
+
+#[test]
+fn routing_accepts_provider_share_lists_and_rejects_unsupported_options_locally() {
+    let root = json!({"proxy-providers":{"Remote":{"type":"http","url":"https://example.invalid/list"}},
+        "proxy-groups":[{"name":"Entry","type":"select","use":["Remote"]}],"rules":["MATCH,Entry"]});
+    let doc = json!({"proxies":[null,{"name":"Broken","type":"ss","server":"ss.invalid","port":"0"},
+        {"name":"Legacy","type":"vmess","server":"vm.invalid","port":80,"alterId":64,"uuid":"96c321dc-e025-408b-8f5e-f98e9f9ec65a"},
+        {"name":"Plugin","type":"ss","server":"ss.invalid","port":443,"password":"k","cipher":"aes-128-gcm","plugin":"external"},
+        {"name":"Good","type":"Shadowsocks","server":"ss.invalid","port":"24443","password":"fixture","cipher":"aes-128-gcm"}]});
+    for body in [
+        doc.to_string(),
+        "hy2://fixture@h.invalid:443?sni=h.invalid#Good".to_string(),
+    ] {
+        let catalog = Catalog::parse_for_routing(
+            &serde_json::to_vec(&root).unwrap(),
+            &BTreeMap::from([("Remote".to_string(), body)]),
+        )
+        .unwrap();
+        let profile = Profile::from_graph(
+            Arc::new(Graph::compile(catalog).unwrap()),
+            &BTreeMap::new(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(profile.selections()["Entry"], "Good");
+        assert_eq!(profile.nodes()["Good"]["provider"], "Remote");
+        for member in profile.groups()["Entry"]
+            .iter()
+            .filter(|name| *name != "Good")
+        {
+            assert_eq!(profile.nodes()[member]["supported"], false);
+            assert!(profile.select("Entry", member).is_err());
+        }
+    }
+}
+
+#[test]
+fn extended_subscription_keeps_protocol_options_and_rejects_conflicts() {
+    let nodes = json!([
+       {"type":"ssr","name":"BadSSR","cipher":"none","protocol":"origin","password":"no-plaintext"},
+       {"type":"snell","name":"BadSnell","version":6,"mode":"unsafe-raw","psk":"not-in-summary"},
+       {"type":"tuic","name":"WrongVersion","version":5,"token":"not-in-summary"},
+       {"type":"tuic","name":"MixedAuth","token":"not-in-summary","uuid":"99770790-d773-4f17-99da-1c199746794e","password":"not-in-summary"},
+       {"type":"ss","name":"BadPlugin","cipher":"aes-128-gcm","password":"not-in-summary","plugin":"obfs","plugin-opts":{"mode":"http","host":"x\r\nInjected: yes"}},
+       {"type":"ss","name":"BadTLS","cipher":"aes-128-gcm","password":"not-in-summary","plugin":"v2ray-plugin","tls":true,"plugin-opts":{"tls":false}},
+       {"type":"ShadowsocksR","name":"R","cipher":"aes-256-cfb","protocol":"auth_aes128_md5","obfs":"http_post","obfsparam":"a.invalid","protocolparam":"23:private","password":"not-in-summary","udp":true},
+       {"type":"tuic","name":"Token","token":"not-in-summary","version":"4"},
+       {"type":"snell","name":"V2","version":"2","psk":"not-in-summary","udp":true},
+       {"type":"snell","name":"V6","version":6,"psk":"not-in-summary","udp":true},
+       {"type":"ss","name":"WS","cipher":"aes-128-gcm","password":"not-in-summary","plugin":"v2ray-plugin","plugin-opts":{"mode":"websocket","mux":true,"path":"/wire"},"udp":true}
+    ]);
+    let mut doc = json!({"proxies":nodes,"rules":["MATCH,All"]});
+    let mut labels = Vec::new();
+    for p in doc["proxies"].as_array_mut().unwrap() {
+        p["server"] = "node.invalid".into();
+        p["port"] = "443".into();
+        labels.push(p["name"].clone());
+    }
+    doc["proxy-groups"] = json!([{"name":"All","type":"select","proxies":labels}]);
+    let catalog =
+        Catalog::parse_for_routing(&serde_json::to_vec(&doc).unwrap(), &BTreeMap::new()).unwrap();
+    let graph = Profile::from_graph(
+        Arc::new(Graph::compile(catalog).unwrap()),
+        &BTreeMap::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(graph.selections()["All"], "R");
+    for name in [
+        "BadSSR",
+        "BadSnell",
+        "WrongVersion",
+        "MixedAuth",
+        "BadPlugin",
+        "BadTLS",
+    ] {
+        assert_eq!(graph.nodes()[name]["supported"], false, "{name}");
+        assert!(graph.select("All", name).is_err());
+    }
+    for name in ["R", "Token", "V2", "V6", "WS"] {
+        assert_eq!(graph.nodes()[name]["supported"], true, "{name}");
+        assert_eq!(graph.nodes()[name]["udp"], name != "V2", "{name}");
+    }
+    let summary = serde_json::to_string(graph.nodes()).unwrap();
+    for secret in ["not-in-summary", "23:private", "no-plaintext"] {
+        assert!(!summary.contains(secret))
+    }
 }

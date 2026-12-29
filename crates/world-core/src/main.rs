@@ -2,29 +2,70 @@ mod address_race;
 mod admission;
 mod anytls;
 mod capacity;
+mod carrier;
+#[cfg(world_clients)]
+mod clients;
 mod config;
 mod control;
 mod diagnostics;
 mod dns;
 mod domain_recovery;
 mod front_dial;
+mod grpc;
 mod hello;
 mod http_landing;
 mod path_events;
 mod hy2;
+mod obfs;
+mod outer;
 mod preconnect;
 mod private_peer;
 mod probe;
 mod profile;
+mod proxy;
+mod quic_session;
 mod relay;
 mod runtime;
+mod snell;
 mod socks;
+mod ssr;
 mod timing;
 mod tls;
 mod transparent;
 mod trojan;
+mod tuic;
 mod udp_route;
 mod vless;
+mod wireguard;
+
+// Collect on the worker that served the burst, away from the socket hot
+// path. In particular, a mostly idle router may not allocate again soon
+// enough for mimalloc's deferred frees to run.
+#[cfg(all(target_os = "linux", target_env = "musl"))]
+mod allocator {
+    use std::cell::Cell;
+
+    #[global_allocator]
+    static ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+    thread_local! { static CLOSED: Cell<usize> = const { Cell::new(0) }; }
+
+    pub fn closed() {
+        CLOSED.set(CLOSED.get().saturating_add(1));
+    }
+
+    pub fn idle() {
+        if CLOSED.get() >= 128 {
+            CLOSED.set(0);
+            unsafe extern "C" {
+                fn mi_collect(force: bool);
+            }
+            // SAFETY: linked mimalloc's thread-local collection accepts a
+            // C bool and takes no pointers to Rust-owned allocations.
+            unsafe { mi_collect(true) };
+        }
+    }
+}
 
 use std::io::{self, ErrorKind};
 use std::net::{IpAddr, SocketAddr};
@@ -40,8 +81,8 @@ use profile::Route;
 use runtime::Runtime;
 use socks::Target;
 
-pub(crate) trait Transport: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
+pub(crate) trait Transport: std::any::Any + AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: std::any::Any + AsyncRead + AsyncWrite + Unpin + Send> Transport for T {}
 pub(crate) type BoxStream = Box<dyn Transport>;
 
 fn log_timeout(network: &str, source: std::net::IpAddr, target: &Target) {
@@ -152,7 +193,8 @@ async fn dial(
 ) -> Result<BoxStream, DialFailure> {
     let (front, landing) = match route {
         Route::Proxy { front, landing, .. } => (front, landing),
-        Route::Reject => {
+        Route::Dns => return dns::outbound(false).map_err(|e| DialFailure {stage:"dns",kind:e.kind()}),
+        Route::Reject | Route::Rematch { .. } => {
             timing::stage("policy");
             return Err(DialFailure {
                 stage: "policy",
@@ -307,13 +349,58 @@ impl Ingress {
     }
 }
 
+enum TcpRelay {
+    Standard(relay::ReadSizes),
+    AnyTls,
+}
+
+struct TcpObservation<'a> {
+    relay: TcpRelay,
+    source: diagnostics::Source,
+    path: path_events::Path,
+    tracked: runtime::ConnectionRegistration<'a>,
+    record: Option<timing::DialRecord>,
+}
+
+impl TcpObservation<'_> {
+    fn failure(&self, kind: ErrorKind, phase: &'static str) {
+        path_events::tcp(self.source, phase, kind, &self.path, Some(self.tracked.id()));
+        if let Some(record) = &self.record {
+            record.observe_error(kind, phase);
+        }
+    }
+}
+
 async fn serve_client(
     runtime: &Runtime,
-    mut client: TcpStream,
+    client: (TcpStream, SocketAddr),
     ingress: Ingress,
     fake_ip: Option<&dns::FakeIp>,
 ) -> io::Result<()> {
-    client.set_nodelay(true)?;
+    // The largest DNS/handshake future would otherwise remain allocated in
+    // every established TCP task for the entire lifetime of the relay.
+    let Some((mut client, mut upstream, observation)) =
+        Box::pin(prepare_client(runtime, client, ingress, fake_ip)).await?
+    else {
+        return Ok(());
+    };
+    let idle = Duration::from_secs(30 * 60);
+    match observation.relay {
+        TcpRelay::AnyTls => anytls::relay_tcp(client, &mut upstream, idle).await,
+        TcpRelay::Standard(sizes) => relay::run(&mut client, &mut upstream, idle, sizes).await,
+    }
+    .inspect_err(|error| observation.failure(error.kind(), "relay"))
+}
+
+async fn prepare_client<'a>(
+    runtime: &'a Runtime,
+    (mut client, peer): (TcpStream, SocketAddr),
+    ingress: Ingress,
+    fake_ip: Option<&dns::FakeIp>,
+) -> io::Result<Option<(TcpStream, BoxStream, TcpObservation<'a>)>> {
+    if !cfg!(target_os = "linux") || matches!(ingress, Ingress::Transparent) {
+        client.set_nodelay(true)?;
+    }
     let source_kind = ingress.source();
     let target = match ingress {
         Ingress::Socks => timeout(Duration::from_secs(10), socks::request(&mut client))
@@ -340,7 +427,6 @@ async fn serve_client(
     // Retain the chosen transport for the life of this stream. An old subscription
     // with thousands of other nodes can be released as soon as a change commits.
     let snapshot = runtime.snapshot();
-    let peer = client.peer_addr()?;
     let dns_policy = snapshot.dns();
     let (mut policy_target, shared_candidates) =
         match dns::real_candidates(dns_policy.as_deref(), peer.ip(), target.clone())
@@ -393,7 +479,7 @@ async fn serve_client(
                 if let Ingress::Socks = ingress {
                     let _ = socks::reply(&mut client, failure.reply_code()).await;
                 }
-                return Ok(());
+                return Ok(None);
             }
         }
     } else {
@@ -458,7 +544,7 @@ async fn serve_client(
                     if let Ingress::Socks = ingress {
                         socks::reply(&mut client, failure.reply_code()).await?;
                     }
-                    return Ok(());
+                    return Ok(None);
                 }
             }
         }
@@ -469,7 +555,7 @@ async fn serve_client(
             // A client that has already closed cannot receive the denial.
             let _ = socks::reply(&mut client, 0x02).await;
         }
-        return Ok(());
+        return Ok(None);
     }
     let health = matches!(snapshot.as_ref(),runtime::Snapshot::Managed{profile,..} if !profile.automatic().is_empty())
         .then(||(Arc::downgrade(&snapshot),chain.clone()));
@@ -508,16 +594,34 @@ async fn serve_client(
         }),
     )
     .await;
-    let observe_reset = |kind, phase| {
-        path_events::tcp(source_kind, phase, kind, &event_path, Some(tracked.id()));
-        if let Some(record) = &dial_record {
-            record.observe_error(kind, phase);
-        }
+    let relay = match &route {
+        Route::Proxy {
+            front,
+            landing: None,
+            ..
+        } => match front.as_ref() {
+            config::Front::Proxy(proxy) => TcpRelay::Standard(
+                proxy
+                    .upload_limit()
+                    .map(relay::ReadSizes::fixed_upload)
+                    .unwrap_or_default(),
+            ),
+            config::Front::Anytls(_) => TcpRelay::AnyTls,
+            _ => TcpRelay::Standard(Default::default()),
+        },
+        _ => TcpRelay::Standard(Default::default()),
     };
-    let mut upstream = match opened {
+    let observation = TcpObservation {
+        relay,
+        source: source_kind,
+        path: event_path,
+        tracked,
+        record: dial_record,
+    };
+    let upstream = match opened {
         Ok(stream) => stream,
         Err(failure) => {
-            observe_reset(failure.kind, "dial");
+            observation.failure(failure.kind, "dial");
             source_kind.failure(failure.stage, failure.kind);
             if let Some((observed, chain)) = health
                 && let Some(snap) = observed.upgrade()
@@ -530,24 +634,81 @@ async fn serve_client(
             } else {
                 eprintln!("route failed: {} ({:?})", failure.stage, failure.kind);
             }
-            return match ingress {
-                Ingress::Socks => socks::reply(&mut client, failure.reply_code()).await,
-                Ingress::Transparent => Ok(()),
-            };
+            if let Ingress::Socks = ingress {
+                socks::reply(&mut client, failure.reply_code()).await?;
+            }
+            return Ok(None);
         }
     };
     if let Ingress::Socks = ingress {
         socks::reply(&mut client, 0).await.inspect_err(|error| {
-            observe_reset(error.kind(), "client-reply");
+            observation.failure(error.kind(), "client-reply");
         })?;
     }
-    relay::run(&mut client, &mut upstream, Duration::from_secs(30 * 60)).await.inspect_err(|error| {
-        observe_reset(error.kind(), "relay");
-    })
+    Ok(Some((client, upstream, observation)))
 }
 
-#[tokio::main]
-async fn main() -> io::Result<()> {
+#[cfg(test)]
+#[test]
+fn tcp_task_memory_budget() {
+    fn size<F, A, B, C, D, R>(_: F) -> usize
+    where
+        F: FnOnce(A, B, C, D) -> R,
+    {
+        std::mem::size_of::<R>()
+    }
+    let retained = size(serve_client);
+    println!("tcp task bytes {retained} setup bytes {}", size(prepare_client));
+    assert!(retained < 4096, "TCP task retains {retained} bytes");
+    let setup = size(prepare_client);
+    assert!(setup < 24 * 1024, "TCP setup reserves {setup} bytes");
+}
+
+// The kernel clamps the listen queue to somaxconn. Active connections
+// remain subject to the separate device and source admission limits.
+const TCP_BACKLOG: u32 = 4096;
+
+fn bind_socks(address: SocketAddr) -> io::Result<TcpListener> {
+    use tokio::net::TcpSocket;
+    let socket = if address.is_ipv4() {
+        TcpSocket::new_v4()?
+    } else {
+        TcpSocket::new_v6()?
+    };
+    #[cfg(unix)]
+    socket.set_reuseaddr(true)?;
+    // Linux inherits TCP_NODELAY on accept. Transparent listeners use
+    // their own socket setup and still set it on the accepted stream.
+    #[cfg(target_os = "linux")]
+    socket.set_nodelay(true)?;
+    socket.bind(address)?;
+    socket.listen(TCP_BACKLOG)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+#[tokio::test]
+async fn accepted_socks_inherits_nodelay() {
+    let listener = bind_socks("127.0.0.1:0".parse().unwrap()).unwrap();
+    let client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (accepted, source) = listener.accept().await.unwrap();
+    assert!(accepted.nodelay().unwrap());
+    assert_eq!(source, client.local_addr().unwrap());
+}
+
+fn main() -> io::Result<()> {
+    let mut runtime = tokio::runtime::Builder::new_multi_thread();
+    #[cfg(all(target_os = "linux", target_env = "musl"))]
+    runtime.on_thread_park(allocator::idle);
+    // Poll I/O regularly during bursts of ready handshake tasks.
+    runtime
+        .enable_all()
+        .event_interval(16)
+        .max_io_events_per_tick(64)
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> io::Result<()> {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     #[cfg(target_os = "linux")]
     if let [verb, rest @ ..] = args.as_slice() {
@@ -605,12 +766,12 @@ async fn main() -> io::Result<()> {
     let mut udp_listeners = Vec::new();
     let runtime = match config::load(&path)? {
         Boot::Static(config) => {
-            listeners.push((TcpListener::bind(config.listen).await?, Ingress::Socks));
+            listeners.push((bind_socks(config.listen)?, Ingress::Socks));
             Runtime::fixed(*config)
         }
         Boot::Managed(settings) => {
             controller = Some(control::Control::bind(&settings.control_socket)?);
-            listeners.push((TcpListener::bind(settings.listen).await?, Ingress::Socks));
+            listeners.push((bind_socks(settings.listen)?, Ingress::Socks));
             for &address in &settings.transparent_listen {
                 listeners.push((transparent::bind(address)?, Ingress::Transparent));
                 #[cfg(target_os = "linux")]
@@ -639,11 +800,21 @@ async fn main() -> io::Result<()> {
                     settings.reserve_r1224_fakeip_range,
                 )?);
             }
+            #[cfg(world_clients)]
+            if let Some(policy) = &settings.policy_state_file {
+                clients::state_path(policy);
+            }
             Runtime::managed(*settings, path.parent().unwrap().to_owned()).await?
         }
     };
+    #[cfg(target_os = "linux")]
+    if let Some((listener, _)) = listeners.first() {
+        runtime.flow_capacity.prepare_tcp_table(listener);
+    }
     let runtime = Arc::new(runtime);
     let slots = admission::FlowSlots::new(runtime.flow_capacity.tcp);
+    #[cfg(world_clients)]
+    let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     let mut services = tokio::task::JoinSet::new();
     services.spawn(diagnostics::log_policy_rejects());
     if let Some(map) = &fake_ip {
@@ -668,9 +839,25 @@ async fn main() -> io::Result<()> {
     }
     if let Some(controller) = controller {
         services.spawn(runtime.clone().run_health());
-        services.spawn(controller.serve(runtime));
+        services.spawn(controller.serve(runtime.clone()));
     }
-    services.join_next().await.expect("at least one listener")?
+    #[cfg(world_clients)]
+    tokio::select! {
+        result = services.join_next() => result.expect("at least one listener")?,
+        _ = terminate.recv() => {
+            // A FIN from the last user can race SIGTERM. Keep the profile
+            // and its tunnel stack alive while previously admitted streams
+            // finish both directions. Never block a service restart on a
+            // long-lived flow or an unresponsive peer.
+            services.shutdown().await;
+            let _ = timeout(Duration::from_millis(750), slots.wait_empty()).await;
+            Ok(())
+        }
+    }
+    #[cfg(not(world_clients))]
+    {
+        services.join_next().await.expect("at least one listener")?
+    }
 }
 
 async fn accept_clients(
@@ -681,6 +868,7 @@ async fn accept_clients(
     fake_ip: Option<Arc<dns::FakeIp>>,
 ) -> io::Result<()> {
     println!("listening {}", listener.local_addr()?);
+    let mut accepted = 0;
     loop {
         let (client, peer) = match listener.accept().await {
             Ok(pair) => pair,
@@ -705,10 +893,18 @@ async fn accept_clients(
         let fake_ip = fake_ip.clone();
         tokio::spawn(async move {
             let _slot = slot;
-            if let Err(error) = serve_client(&runtime, client, ingress, fake_ip.as_deref()).await {
+            if let Err(error) = serve_client(&runtime, (client, peer), ingress, fake_ip.as_deref()).await {
                 // Log the category only. Peer-controlled protocol messages may contain private data.
                 eprintln!("client stream ended: {:?}", error.kind());
             }
+            #[cfg(all(target_os = "linux", target_env = "musl"))]
+            allocator::closed();
         });
+        // Leave time for existing TLS, SOCKS and reply tasks during a burst.
+        accepted += 1;
+        if accepted >= 8 {
+            accepted = 0;
+            tokio::task::yield_now().await;
+        }
     }
 }

@@ -18,19 +18,19 @@ use tokio_tungstenite::{
 
 #[derive(Default, Deserialize)]
 #[serde(rename_all = "kebab-case", deny_unknown_fields)]
-pub(super) struct Options {
+pub(crate) struct Options {
     path: Option<String>,
     #[serde(default)]
     headers: BTreeMap<String, String>,
 }
 
 #[derive(Clone)]
-pub(super) struct Settings {
+pub(crate) struct Settings {
     uri: Uri,
     headers: HeaderMap,
 }
 impl Settings {
-    pub(super) fn new(opts: Options, peer: &Target, tls: bool) -> io::Result<Self> {
+    pub(crate) fn new(opts: Options, peer: &Target, tls: bool) -> io::Result<Self> {
         let path = opts.path.as_deref().unwrap_or("/");
         if !path.starts_with('/')
             || path.starts_with("//")
@@ -39,7 +39,7 @@ impl Settings {
                 .split_once('?')
                 .is_some_and(|(_, q)| q.split('&').any(|kv| kv.starts_with("ed=")))
         {
-            return Err(invalid("unsupported VLESS WebSocket path or early data"));
+            return Err(invalid("unsupported WebSocket path or early data"));
         }
         let scheme = if tls { "wss" } else { "ws" };
         let uri = format!("{scheme}://{peer}{path}")
@@ -60,7 +60,7 @@ impl Settings {
         }
         Ok(Self { uri, headers })
     }
-    pub(super) async fn open(&self, stream: BoxStream) -> io::Result<BoxStream> {
+    pub(crate) async fn open(&self, stream: BoxStream) -> io::Result<BoxStream> {
         let mut req = self
             .uri
             .clone()

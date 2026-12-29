@@ -253,7 +253,7 @@ impl<'a> Catalog<'a> {
                 "Shadowsocks" | "ShadowsocksR" | "Snell" | "Socks5" | "Http" | "Vmess"
                 | "Vless" | "Trojan" | "Hysteria" | "Hysteria2" | "WireGuard" | "Tuic"
                 | "Ssh" | "Mieru" | "AnyTLS" | "Sudoku" | "Masque" | "TrustTunnel"
-                | "ShadowQuic" | "OpenVPN" | "Tailscale" | "ZeroTier" | "EasyTier" | "GostRelay" => {}
+                | "ShadowQuic" | "Naive" | "OpenVPN" | "Tailscale" | "ZeroTier" | "EasyTier" | "GostRelay" => {}
                 // Dynamic groups and non-forwarding adapters have no stable physical hop.
                 _ => return None,
             }

@@ -149,6 +149,7 @@ pub(super) fn expand(
     value: &mut Value,
     resolved: &BTreeMap<String, String>,
     pending: &BTreeMap<String, String>,
+    routing: bool,
 ) -> Result<Expansion, ImportError> {
     let providers = value.get("proxy-providers").cloned();
     let Some(providers) = providers else {
@@ -232,6 +233,9 @@ pub(super) fn expand(
         let prefix = decoration("additional-prefix")?;
         let suffix = decoration("additional-suffix")?;
         for entry in payload {
+            if routing && !super::named(entry) {
+                continue;
+            }
             let mut node = entry.clone();
             if let Some(overrides) = overrides.and_then(Value::as_object) {
                 for (key, field) in overrides {
@@ -320,6 +324,20 @@ pub(super) fn groups(
             std::iter::once(node.name.as_str()).chain(node.aliases.iter().map(String::as_str))
         {
             names.entry(name).or_default().insert(node.id);
+        }
+    }
+    if group_member_budget.is_some() {
+        // A named but malformed member still exists in the runtime graph. It
+        // must be resolvable as unavailable, never as a missing selector edge.
+        for entry in entries.into_iter().flatten() {
+            if let Some(name) = entry["name"].as_str()
+                && !names.contains_key(name)
+            {
+                names
+                    .entry(name)
+                    .or_default()
+                    .insert(node_identity(entry, "proxies", "name")?);
+            }
         }
     }
     let mut definitions = BTreeMap::new();

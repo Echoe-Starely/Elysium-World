@@ -1,5 +1,6 @@
 mod reality;
-mod ws;
+pub(crate) mod ws;
+use crate::carrier::Carrier;
 pub(crate) use reality::wire_target;
 
 use crate::{BoxStream, socks::Target};
@@ -31,7 +32,9 @@ struct Options {
     port: u16,
     uuid: String,
     network: Option<String>,
-    ws_opts: Option<ws::Options>,
+    ws_opts: Option<serde_json::Value>,
+    #[serde(rename = "grpc-opts")]
+    _grpc: Option<serde_json::Value>,
     tls: Option<bool>,
     servername: Option<String>,
     sni: Option<String>,
@@ -55,9 +58,10 @@ pub(crate) struct Settings {
     tls_name: Option<ServerName<'static>>,
     ca: Option<String>,
     alpn: Vec<Vec<u8>>,
-    ws: Option<ws::Settings>,
+    carrier: Carrier,
     reality: Option<xray_transport::RealityClientConfig>,
     pub udp: bool,
+    xudp: bool,
 }
 impl Settings {
     pub(crate) fn parse(value: &serde_json::Value) -> io::Result<Self> {
@@ -126,39 +130,23 @@ impl Settings {
         } else {
             None
         };
-        let ws = match (raw.network.as_deref().unwrap_or("tcp"), raw.ws_opts) {
-            ("tcp", None) => None,
-            ("ws", opts) => Some(ws::Settings::new(opts.unwrap_or_default(), &peer, tls)?),
-            _ => return Err(invalid("unsupported VLESS transport")),
-        };
-        let alpn = raw.alpn.unwrap_or_else(|| {
-            if tls && ws.is_some() {
-                vec!["http/1.1".into()]
-            } else {
-                vec![]
-            }
-        });
-        if alpn
-            .iter()
-            .any(|s| s.is_empty() || s.len() > 255 || (ws.is_some() && s != "http/1.1"))
-        {
-            return Err(invalid("unsupported VLESS ALPN"));
-        }
-        // Native UDP command carries a fixed destination followed by length-prefixed
-        // datagrams. XUDP / packetaddr need different framing. TCP remains usable.
+        let carrier = Carrier::parse(value, &peer, tls)?;
+        let alpn = carrier.alpn(raw.alpn, tls)?;
+        let xudp = reality.is_some() || raw.packet_encoding.as_deref() == Some("xudp");
         let udp = raw.udp == Some(true)
-            && (reality.is_some()
+            && (xudp
                 || raw
                     .packet_encoding
                     .as_deref()
                     .is_none_or(|e| matches!(e, "" | "none")));
         Ok(Self {
             peer,
+            xudp,
             id,
             tls_name,
             ca: raw.ca_str,
-            alpn: alpn.into_iter().map(String::into_bytes).collect(),
-            ws,
+            alpn,
+            carrier,
             reality,
             udp,
         })
@@ -176,9 +164,10 @@ impl Settings {
             peer: self.peer.to_string().into(),
             id: self.id,
             tls,
-            ws: self.ws.clone(),
+            carrier: self.carrier.clone(),
             reality: self.reality.clone(),
             udp: self.udp,
+            xudp: self.xudp,
         })
     }
 }
@@ -187,53 +176,61 @@ pub(crate) struct VlessFront {
     pub(crate) peer: crate::dns::provider_hosts::Endpoint,
     id: [u8; 16],
     tls: Option<(TlsConnector, ServerName<'static>)>,
-    ws: Option<ws::Settings>,
+    carrier: Carrier,
     reality: Option<xray_transport::RealityClientConfig>,
     udp: bool,
+    xudp: bool,
 }
 impl VlessFront {
     pub(crate) fn xudp(&self) -> bool {
-        self.reality.is_some()
+        self.xudp
     }
 
     pub(crate) async fn open(&self, target: &Target, udp: bool) -> io::Result<BoxStream> {
-        if udp && (!self.udp || (self.xudp() && target.port() == 443)) {
+        if udp && (!self.udp || (self.reality.is_some() && target.port() == 443)) {
             return Err(io::ErrorKind::Unsupported.into());
         }
         crate::timing::front_reuse(false);
         crate::timing::stage("front-dns");
         let peers = self.peer.resolve().await?;
         if let Some(config) = &self.reality {
-            return reality::open(crate::front_dial::tcp(peers).await?, config, self.id, target, udp).await;
+            return reality::open(
+                crate::front_dial::tcp(peers).await?,
+                config,
+                self.id,
+                target,
+                udp,
+            )
+            .await;
         }
-        let mut stream: BoxStream = if let Some((tls, name)) = &self.tls {
-            Box::new(crate::front_dial::tls(peers, tls, name).await?)
-        } else {
-            Box::new(crate::front_dial::tcp(peers).await?)
-        };
-        if let Some(ws) = &self.ws {
-            crate::timing::stage("front-websocket");
-            stream = ws.open(stream).await?;
-        }
+        let stream = self
+            .peer
+            .stream(peers, self.tls.as_ref().map(|(tls, name)| (tls, name)))
+            .await?;
+        let mut stream = self.carrier.open(stream).await?;
         crate::timing::stage("vless-command");
         let mut header = Vec::with_capacity(48);
         header.push(0);
         header.extend(self.id);
-        header.extend([0, if udp { 2 } else { 1 }]);
-        header.extend(target.port().to_be_bytes());
-        match target.ip() {
-            Some(IpAddr::V4(ip)) => {
-                header.push(1);
-                header.extend(ip.octets())
-            }
-            Some(IpAddr::V6(ip)) => {
-                header.push(3);
-                header.extend(ip.octets())
-            }
-            None => {
-                let name = target.domain().unwrap();
-                header.extend([2, name.len() as u8]);
-                header.extend(name.as_bytes())
+        if udp && self.xudp {
+            header.extend([0, 3]); // VLESS mux commands carry targets in the individual XUDP frames.
+        } else {
+            header.extend([0, if udp { 2 } else { 1 }]);
+            header.extend(target.port().to_be_bytes());
+            match target.ip() {
+                Some(IpAddr::V4(ip)) => {
+                    header.push(1);
+                    header.extend(ip.octets())
+                }
+                Some(IpAddr::V6(ip)) => {
+                    header.push(3);
+                    header.extend(ip.octets())
+                }
+                None => {
+                    let name = target.domain().unwrap();
+                    header.extend([2, name.len() as u8]);
+                    header.extend(name.as_bytes())
+                }
             }
         }
         stream.write_all(&header).await?;
@@ -324,12 +321,21 @@ mod tests {
         let mut ws = base.clone();
         ws["network"] = json!("ws");
         ws["ws-opts"] = json!({"path":"/route","headers":{"Host":"example.test"}});
-        assert!(Settings::parse(&ws).unwrap().ws.is_some());
+        assert!(matches!(
+            Settings::parse(&ws).unwrap().carrier,
+            Carrier::WebSocket(_)
+        ));
+        let mut grpc = base.clone();
+        grpc["network"] = json!("grpc");
+        assert!(matches!(
+            Settings::parse(&grpc).unwrap().carrier,
+            Carrier::Grpc(_)
+        ));
         for (key, value) in [
             ("reality-opts", json!({"public-key":"example"})),
             ("flow", json!("xtls-rprx-vision")),
             ("skip-cert-verify", json!(true)),
-            ("network", json!("grpc")),
+            ("network", json!("unknown")),
             ("encryption", json!("unimplemented")),
         ] {
             let mut node = base.clone();
@@ -338,6 +344,8 @@ mod tests {
         }
         let mut xudp = base;
         xudp["packet-encoding"] = json!("xudp");
+        assert!(Settings::parse(&xudp).unwrap().udp);
+        xudp["packet-encoding"] = json!("packetaddr");
         assert!(!Settings::parse(&xudp).unwrap().udp);
     }
 

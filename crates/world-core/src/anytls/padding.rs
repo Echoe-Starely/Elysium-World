@@ -88,6 +88,10 @@ impl Scheme {
         })
     }
 
+    pub fn pads(&self, index: usize) -> bool {
+        index < self.rules.len()
+    }
+
     pub fn auth_padding(&self) -> usize {
         match self.rules.first().and_then(|r| r.first()) {
             Some(Step::Size(low, high)) => choose(*low, *high),

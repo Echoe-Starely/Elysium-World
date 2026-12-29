@@ -724,7 +724,9 @@ impl Policy {
                 .unwrap()
                 .trim_end_matches('.')
                 .to_ascii_lowercase();
-            self.checked_addresses(p, &name, true, self.ipv6 && self.front_ipv6)
+            // Only a hostname needs the multi-resolver DNS future. Avoid
+            // reserving its workspace in every literal-IP dial.
+            Box::pin(self.checked_addresses(p, &name, true, self.ipv6 && self.front_ipv6))
                 .await?
         };
         let peers = ips

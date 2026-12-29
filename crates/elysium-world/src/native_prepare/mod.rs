@@ -316,6 +316,14 @@ fn prepare(directory: &Path, config: &Path, out: &Path, step: Preparation) -> io
         }
         doc.insert("elysium-desktop-fronts".into(), serde_json::from_slice(&bytes)?);
     }
+    // Keep preparation consistent with the native route compiler. Scalar
+    // provider rows and nameless records cannot be referenced by a selector.
+    if let Some(nodes) = doc.get_mut("proxies").and_then(Value::as_array_mut) {
+        if nodes.len() > crate::subscription::MAX_NODE_ENTRIES {
+            return Err(bad("too many node records"));
+        }
+        nodes.retain(crate::subscription::named);
+    }
     // r1224 projected the profile-wide switch onto the chained landing nodes.
     let mut parked = false;
     let mut parked_anytls = false;

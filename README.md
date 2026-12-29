@@ -36,6 +36,8 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 | 自定义配置 | 可以导入自己的 YAML，保留原有配置并在配置列表里切换。 |
 | 运行诊断 | 在路由器上处理 DNS、TCP 和 UDP 流量，通过控制面板、规则和日志查看线路选择。 |
 
+World 1.1.12 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
+
 ## 第一次配置
 
 1. 在「生态」中打开 **Elysium World**，进入「订阅」，选择左侧固定的 **Elysium.yaml**。
@@ -70,7 +72,7 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.11 需要 Elysium OS r1294 或更高版本。** r1295 内置 World 1.1.9，可直接在「生态」中升级。World 负责校验预设、刷新订阅、恢复选线和转发流量。系统负责服务监管、防火墙、系统 DNS 接管和网络恢复。
+**World 1.1.12 需要 Elysium OS r1294 或更高版本。** 更新时 World 会短暂重启，已建立的连接可能需要重连。无需重启路由器。World 负责校验预设、刷新订阅、恢复选线和转发流量。系统负责服务监管、防火墙、系统 DNS 接管和网络恢复。
 
 主页暂时读不到状态时，开关保留上次确认的位置并暂停操作。连续 3 次查询失败后，页面会提示当前显示的是上次确认的状态。连接恢复后，提示会自动消失。只有确认 World 已关闭，开关才会变灰。
 
@@ -124,12 +126,26 @@ cargo test --locked --manifest-path crates/world-core/Cargo.toml --test native_p
 
 ### 构建 x86-64 核心
 
-准备好 `x86_64-unknown-linux-musl` 目标和兼容的链接工具链后运行以下命令。
+完整节点版需要 `x86_64-unknown-linux-musl` 目标、Linux 版 Zig 0.14.1、Go 1.27.5、GNU binutils、CMake、Make、Perl、C/C++ 编译器和 libclang。首次运行需要获取锁定的 Go 模块。下方脚本启用 `native-clients`，将客户端库静态链接到 World。普通 Cargo 构建默认只包含 Rust 侧的节点实现。
 
 ```sh
-cargo build --locked --release --target x86_64-unknown-linux-musl \
-  --manifest-path crates/world-core/Cargo.toml --bin world-core
+bash tooling/build-world-core-musl.sh
 export CORE="$PWD/crates/world-core/target/x86_64-unknown-linux-musl/release/world-core"
+"$CORE" supports native-prepare-v1
+"$CORE" supports profile-v1
+```
+
+1.1.12 的完整安装包受系统 64 MiB 大小限制。发布时使用 GNU `strip` 和 [UPX 4.2.2](https://github.com/upx/upx/releases/tag/v4.2.2) 压缩核心，校验解压结果与去除符号后的文件一致，再和应用服务、界面一起打包签名。设备无需安装 UPX。与未压缩版本相比，启动时需要解压，耗时取决于 CPU。
+
+```sh
+set -eu
+out=$(mktemp -d)
+strip -s -o "$out/world-core.stripped" "$CORE"
+upx-ucl -3 -o "$out/world-core" "$out/world-core.stripped"
+upx-ucl -t "$out/world-core"
+upx-ucl -d -o "$out/world-core.unpacked" "$out/world-core"
+cmp "$out/world-core.stripped" "$out/world-core.unpacked"
+export CORE="$out/world-core"
 "$CORE" supports native-prepare-v1
 "$CORE" supports profile-v1
 ```
@@ -151,4 +167,4 @@ Elysium World 的自有代码采用 [GPL-3.0-or-later](LICENSE)。你可以选�
 
 ## 第三方组件
 
-[协议依赖声明](THIRD_PARTY_NOTICES.txt)保留内置核心随附的来源和许可文本，包括固定版本的 xray-rust。完整的依赖版本请查阅 [核心锁文件](crates/world-core/Cargo.lock) 和 [配置库锁文件](crates/elysium-world/Cargo.lock)。
+[协议依赖声明](THIRD_PARTY_NOTICES.txt)保留内置核心随附的来源和许可文本，包括固定版本的 xray-rust。完整节点版还在进程内使用静态链接的 [Go 客户端库](crates/world-core/native/THIRD_PARTY_NOTICES.txt)。Rust 依赖版本请查阅 [核心锁文件](crates/world-core/Cargo.lock) 和 [配置库锁文件](crates/elysium-world/Cargo.lock)。

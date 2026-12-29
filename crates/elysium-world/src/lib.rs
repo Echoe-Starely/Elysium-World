@@ -13,6 +13,7 @@ mod rule_resources_tests;
 pub mod runtime;
 #[cfg(test)]
 mod runtime_tests;
+mod share;
 pub mod subscription;
 pub mod subscription_headers;
 pub mod transparent;

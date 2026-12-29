@@ -49,28 +49,30 @@ struct Trace {
 
 tokio::task_local! { static ATTEMPT: RefCell<Attempt>; }
 
-pub(crate) async fn measure<T>(
+pub(crate) fn measure<T>(
     transport: &'static str,
     route: &Route,
     work: impl Future<Output = T>,
-) -> T {
-    scoped(transport, route, None, work).await
+) -> impl Future<Output = T> {
+    scoped(transport, route, None, work)
 }
 
-pub(crate) async fn measure_connection<T>(
+// Forward the task-local future unchanged. An async wrapper keeps space
+// for both its work argument and the scoped future throughout setup.
+pub(crate) fn measure_connection<T>(
     id: u64,
     route: &Route,
     work: impl Future<Output = T>,
-) -> T {
-    scoped("tcp", route, Some(id), work).await
+) -> impl Future<Output = T> {
+    scoped("tcp", route, Some(id), work)
 }
 
-async fn scoped<T>(
+fn scoped<T>(
     transport: &'static str,
     route: &Route,
     connection: Option<u64>,
     work: impl Future<Output = T>,
-) -> T {
+) -> impl Future<Output = T> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
     let direct = connection
         .filter(|_| matches!(route, Route::Direct))
@@ -80,9 +82,23 @@ async fn scoped<T>(
         let (route, landing) = match route {
             Route::Direct => ("direct", false),
             Route::DesktopFront => ("desktop-front", false),
+            Route::Dns => ("dns", false),
+            Route::Rematch { .. } => ("rematch", false),
             Route::Reject => ("reject", false),
             Route::Proxy { front, landing, .. } => (
                 match front.as_ref() {
+                    Front::Proxy(p) => p.label(),
+                    #[cfg(world_clients)]
+                    Front::Client(p) => p.kind,
+                    Front::WireGuard(_) => "wireguard",
+                    Front::Snell(_) => "snell",
+                    Front::Ssr(_) => "ssr",
+                    Front::Tuic(_) => "tuic",
+                    Front::Forward(_, s) => match s.protocol {
+                        crate::config::LandingProtocol::Socks5 => "socks5",
+                        crate::config::LandingProtocol::Https(..) => "https",
+                        crate::config::LandingProtocol::Http => "http",
+                    },
                     Front::Vless(_) => "vless",
                     Front::Hysteria2(_) => "hy2",
                     Front::Trojan(_) => "trojan",
@@ -107,16 +123,14 @@ async fn scoped<T>(
             spans: Vec::new(),
         }
     });
-    ATTEMPT
-        .scope(
-            RefCell::new(Attempt {
-                stage: "route",
-                trace,
-                direct,
-            }),
-            work,
-        )
-        .await
+    ATTEMPT.scope(
+        RefCell::new(Attempt {
+            stage: "route",
+            trace,
+            direct,
+        }),
+        work,
+    )
 }
 
 // The socket's live connections list supplies the matching id. Keep no
@@ -229,8 +243,12 @@ pub(crate) fn recent_dials() -> serde_json::Value {
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) async fn measure_udp<T>(id: u64, route: &Route, work: impl Future<Output = T>) -> T {
-    scoped("udp", route, matches!(route, Route::Direct).then_some(id), work).await
+pub(crate) fn measure_udp<T>(
+    id: u64,
+    route: &Route,
+    work: impl Future<Output = T>,
+) -> impl Future<Output = T> {
+    scoped("udp", route, matches!(route, Route::Direct).then_some(id), work)
 }
 
 pub(crate) fn stage(name: &'static str) {

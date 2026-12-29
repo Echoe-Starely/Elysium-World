@@ -71,6 +71,7 @@ enum FrontProtocol {
     Anytls,
 }
 
+#[cfg(test)]
 pub(crate) fn build_front(
     protocol: &str,
     server: String,
@@ -121,6 +122,14 @@ fn make_front(
 }
 
 pub(crate) enum Front {
+    #[cfg(world_clients)]
+    Client(crate::clients::Front),
+    Forward(crate::dns::provider_hosts::Endpoint, Arc<Landing>),
+    WireGuard(crate::wireguard::Front),
+    Snell(crate::snell::Front),
+    Ssr(crate::ssr::Front),
+    Tuic(crate::tuic::Front),
+    Proxy(crate::proxy::Front),
     Vless(crate::vless::VlessFront),
     Hysteria2(Hy2Front),
     Trojan(crate::trojan::TrojanFront),
@@ -130,6 +139,14 @@ pub(crate) enum Front {
 impl Front {
     pub(crate) fn endpoint_mut(&mut self) -> &mut crate::dns::provider_hosts::Endpoint {
         match self {
+            Self::Proxy(f) => &mut f.peer,
+            #[cfg(world_clients)]
+            Self::Client(f) => &mut f.peer,
+            Self::WireGuard(f) => &mut f.peer,
+            Self::Snell(f) => &mut f.peer,
+            Self::Ssr(f) => &mut f.peer,
+            Self::Tuic(f) => &mut f.peer,
+            Self::Forward(peer, _) => peer,
             Self::Vless(f) => &mut f.peer,
             Self::Hysteria2(f) => &mut f.server,
             Self::Trojan(f) => &mut f.peer,
@@ -138,6 +155,40 @@ impl Front {
     }
     pub async fn open(&self, target: &Target) -> io::Result<crate::BoxStream> {
         match self {
+            Self::Proxy(f) => f.open(target, false).await,
+            #[cfg(world_clients)]
+            Self::Client(f) => f.open(target, false).await,
+            Self::WireGuard(f) => f.open(target).await,
+            Self::Snell(f) => f.open(target).await,
+            Self::Ssr(f) => f.open(target).await,
+            Self::Tuic(f) => f.open(target).await,
+            Self::Forward(endpoint, server) => {
+                let mut stream = crate::front_dial::tcp(endpoint.resolve().await?).await?;
+                let auth = server
+                    .credentials
+                    .as_ref()
+                    .map(|(u, p)| (u.as_str(), p.as_str()));
+                match &server.protocol {
+                    LandingProtocol::Socks5 => {
+                        crate::socks::connect_with_greeting(
+                            &mut stream,
+                            target,
+                            auth,
+                            crate::socks::MethodGreeting::Fresh,
+                        )
+                        .await?;
+                        Ok(Box::new(stream))
+                    }
+                    protocol => {
+                        let tls = if let LandingProtocol::Https(t, n) = protocol {
+                            Some((t, n.clone()))
+                        } else {
+                            None
+                        };
+                        crate::http_landing::connect(Box::new(stream), target, auth, tls).await
+                    }
+                }
+            }
             Self::Vless(front) => front.open(target, false).await,
             Self::Hysteria2(front) => front.open(&target.to_string()).await,
             Self::Trojan(front) => front.open(target).await,

@@ -18,6 +18,7 @@ import hashlib
 import ipaddress
 import json
 import os
+import select
 from pathlib import Path
 import socket
 import socketserver
@@ -153,17 +154,19 @@ class Endpoint(socketserver.BaseRequestHandler):
                 pass
 
 
-def relay(reader, writer):
-    try:
-        while chunk := reader.recv(65536):
-            writer.sendall(chunk)
-    except OSError:
-        pass
-    finally:
-        try:
-            writer.shutdown(socket.SHUT_WR)
-        except OSError:
-            pass
+def relay(tls, origin):
+    # A single owner must drive both directions of the same OpenSSL object.
+    # Concurrent recv/sendall can report an empty TLS read during ticket
+    # writes even while both TCP peers are still established.
+    while True:
+        ready = [tls] if tls.pending() else select.select([tls, origin], [], [], 5)[0]
+        if not ready:
+            raise TimeoutError("idle fixture relay")
+        for reader in ready:
+            chunk = reader.recv(65536)
+            if not chunk:
+                return
+            (origin if reader is tls else tls).sendall(chunk)
 
 
 class Front(socketserver.BaseRequestHandler):
@@ -184,10 +187,7 @@ class Front(socketserver.BaseRequestHandler):
             # A distinct loopback source proves that the endpoint was reached via the proxy.
             with socket.create_connection((ORIGIN[0], 443), timeout=5,
                                           source_address=("127.0.0.2", 0)) as upstream:
-                upload = Thread(target=relay, args=(tls, upstream), daemon=True)
-                upload.start()
-                relay(upstream, tls)
-                upload.join(3)
+                relay(tls, upstream)
 
 
 @contextmanager
@@ -348,7 +348,7 @@ def setup(root):
     return cert, ctx
 
 
-def exercise(binary, nft, baseline):
+def exercise(binary, nft, baseline, repeat_proxy=1):
     with TemporaryDirectory(prefix="world-domain-") as directory, ExitStack() as stack:
         root = Path(directory)
         client = stack.enter_context(isolated_client(nft))
@@ -430,7 +430,8 @@ def exercise(binary, nft, baseline):
                        for ips in fake.values())
             for f in range(2):
                 probe(ctl, "mapped-direct", fake[DIRECT][f], DIRECT, "DIRECT")
-                probe(ctl, "mapped-proxy", fake[PROXY][f], PROXY, "Route")
+                for _ in range(repeat_proxy):
+                    probe(ctl, "mapped-proxy", fake[PROXY][f], PROXY, "Route")
                 probe(ctl, "mapped-reject", fake[BLOCK][f], BLOCK, "deny")
             check_counts(ctl, "mapped")
             known = ledger()
@@ -525,6 +526,7 @@ def main():
 
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--repeat-proxy", type=int, default=1)
     parser.add_argument("--baseline", action="store_true", help="expect both recovery paths to fail")
     source = parser.add_mutually_exclusive_group()
     source.add_argument("--nft-dir", type=Path, help="directory with nft and the musl loader")
@@ -540,7 +542,8 @@ def main():
     nft = [executable.resolve(strict=True)] if executable else ["nft"]
     if loader:
         nft = [loader.resolve(strict=True), "--library-path", nft[0].parent, *nft]
-    exercise(args.binary.resolve(strict=True), nft, args.baseline)
+    assert args.repeat_proxy >= 1
+    exercise(args.binary.resolve(strict=True), nft, args.baseline, args.repeat_proxy)
 
 
 if __name__ == "__main__":

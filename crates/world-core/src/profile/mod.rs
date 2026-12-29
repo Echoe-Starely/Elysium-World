@@ -47,11 +47,16 @@ impl ProcessOrigin {
             return self;
         };
         #[cfg(target_os = "linux")]
-        if !peer.is_loopback() && let Ok(mut interfaces) = nix::ifaddrs::getifaddrs() {
+        if !peer.is_loopback()
+            && let Ok(mut interfaces) = nix::ifaddrs::getifaddrs()
+        {
             let local = interfaces.any(|interface| {
                 interface.address.is_some_and(|addr| {
-                    addr.as_sockaddr_in().is_some_and(|a| std::net::IpAddr::V4(a.ip()) == peer)
-                        || addr.as_sockaddr_in6().is_some_and(|a| std::net::IpAddr::V6(a.ip()).to_canonical() == peer)
+                    addr.as_sockaddr_in()
+                        .is_some_and(|a| std::net::IpAddr::V4(a.ip()) == peer)
+                        || addr
+                            .as_sockaddr_in6()
+                            .is_some_and(|a| std::net::IpAddr::V6(a.ip()).to_canonical() == peer)
                 })
             });
             if !local {
@@ -70,6 +75,11 @@ fn invalid(message: &'static str) -> io::Error {
 
 #[derive(Clone)]
 pub(crate) enum Route {
+    Dns,
+    Rematch {
+        label: Option<String>,
+        table: Option<String>,
+    },
     Proxy {
         front: Arc<Front>,
         landing: Option<Arc<Landing>>,
@@ -83,7 +93,13 @@ pub(crate) enum Route {
 impl Route {
     pub(crate) fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Direct, Self::Direct) | (Self::DesktopFront, Self::DesktopFront) | (Self::Reject, Self::Reject) => true,
+            (Self::Dns, Self::Dns)
+            | (Self::Direct, Self::Direct)
+            | (Self::DesktopFront, Self::DesktopFront)
+            | (Self::Reject, Self::Reject) => true,
+            (Self::Rematch { label: a, table: x }, Self::Rematch { label: b, table: y }) => {
+                a == b && x == y
+            }
             (
                 Self::Proxy {
                     front: a,
@@ -140,6 +156,8 @@ struct Graph {
     nodes: BTreeMap<String, Node>,
     unusable_subscription: Option<&'static str>,
     rules: Vec<Rule>,
+    primary_count: usize,
+    tables: BTreeMap<String, std::ops::Range<usize>>,
     has_resolving_rules: bool,
     rule_titles: Vec<String>,
     public_nodes: BTreeMap<String, Value>,
@@ -333,6 +351,7 @@ impl Graph {
                     "proxy-providers",
                     "proxy-groups",
                     "rules",
+                    "sub-rules",
                     "mode",
                     "elysium-socks5-preconnect",
                     "elysium-desktop-fronts",
@@ -449,30 +468,63 @@ impl Graph {
                 return Err(invalid("invalid, reserved or duplicate node name"));
             }
             names.push(name);
-            let mut node = Node::parse(entry)?;
+            let local_config = allow_files && !provider_by_node.contains_key(name);
+            let mut node = Node::configured(entry, local_config)
+                .unwrap_or(Node::Unsupported("unsupported_node_options"));
+            // A rejected fixed exit must never turn into a plain first-hop route.
+            if entry.get("dialer-proxy").is_some() && matches!(node, Node::Unsupported(_)) {
+                node = Node::Unsupported("unsupported_fixed_exit");
+            }
             let (unsupported_reason, udp) = match &node {
+                Node::Local(_) => (None, true),
                 Node::Front(n) => (None, n.udp),
                 Node::Landing { udp, .. } => (None, *udp),
                 Node::Unsupported(reason) => (Some(reason), false),
             };
-            let mut summary = serde_json::json!({"type":entry["type"],"udp":udp,"supported":unsupported_reason.is_none(),
+            let mut summary = serde_json::json!({"type":entry["type"].as_str().unwrap_or("unknown"),"udp":udp,"supported":unsupported_reason.is_none(),
                 "unsupportedReason":unsupported_reason,
-                "dialer-proxy":entry.get("dialer-proxy"),"provider":provider_by_node.get(name)});
-            if let Node::Front(front) = &mut node {
+                "dialer-proxy":entry["dialer-proxy"].as_str(),"provider":provider_by_node.get(name)});
+            let transport = match &mut node {
+                Node::Front(front) => Some(front),
+                #[cfg(world_clients)]
+                Node::Landing { nested, .. } => nested.as_deref_mut(),
+                _ => None,
+            };
+            if let Some(front) = transport
+                && entry.get("server").is_some()
+            {
+                front.local_config = local_config;
                 use crate::dns::provider_hosts::Binding;
-                let server = entry["server"]
+                let endpoint = if entry["type"] == "tuic" && entry.get("ip").is_some() {
+                    &entry["ip"]
+                } else {
+                    &entry["server"]
+                };
+                let server = endpoint
                     .as_str()
                     .ok_or_else(|| invalid("missing node address"))?;
-                front.local_config = allow_files && !provider_by_node.contains_key(name);
-                if let Some(hosts) = provider_by_node.get(name).and_then(|p| provider_hosts.get(p)) {
+                if let Some(hosts) = provider_by_node
+                    .get(name)
+                    .and_then(|p| provider_hosts.get(p))
+                {
                     front.binding = hosts.binding(server, dns.as_deref(), &system_hosts)?;
+                    for (target, binding) in front.extra_endpoints() {
+                        if let Some(host) = target.domain() {
+                            *binding = hosts.binding(host, dns.as_deref(), &system_hosts)?;
+                            digest.update(serde_json::to_vec(&(name, host, binding))?);
+                        }
+                    }
                     if let Some(binding) = &front.binding {
                         digest.update(serde_json::to_vec(&(name, binding))?);
                     }
                 }
-                let kind = if entry["type"] == "hy2" { "hysteria2".into() } else { entry["type"].clone() };
+                let kind = if entry["type"] == "hy2" {
+                    "hysteria2".into()
+                } else {
+                    entry["type"].clone()
+                };
                 summary["desktopFront"] = serde_json::json!({
-                    "server":entry["server"], "port":entry["port"], "type":kind
+                    "server":server, "port":entry["port"], "type":kind
                 });
                 let original = server.trim_end_matches('.').to_ascii_lowercase();
                 let host = match &front.binding {
@@ -482,14 +534,22 @@ impl Graph {
                 let canonical = dns.as_ref().map_or(host, |p| p.canonical_host(host));
                 let ips = match &front.binding {
                     Some(Binding::Addresses(ips)) => Some(ips.as_slice()),
-                    _ => dns.as_ref().and_then(|p| p.static_front_ips(canonical))
+                    _ => dns
+                        .as_ref()
+                        .and_then(|p| p.static_front_ips(canonical))
                         .or_else(|| system_hosts.get(canonical).map(Vec::as_slice)),
                 };
-                if let Some([ip]) = ips && crate::dns::provider_hosts::public_address(*ip) {
+                if let Some([ip]) = ips
+                    && crate::dns::provider_hosts::public_address(*ip)
+                {
                     summary["desktopFront"]["address"] = serde_json::json!(ip.to_canonical());
                 } else if ips.is_none() && entry["type"] == "trojan" && canonical != original {
                     summary["desktopFront"]["alias"] = serde_json::json!(canonical);
                 }
+            }
+            if node.via().is_some() {
+                // A downstream hop is never an independently dialable front.
+                summary.as_object_mut().unwrap().remove("desktopFront");
             }
             public_nodes.insert(name.into(), summary);
             nodes.insert(name.into(), node);
@@ -501,7 +561,37 @@ impl Graph {
         {
             return Err(invalid("policy group name collision"));
         }
-        let rules = rules::compile(doc, &resources)?;
+        let mut rules = rules::compile(doc, &resources)?;
+        let primary_count = rules.len();
+        let mut tables = BTreeMap::new();
+        if let Some(raw) = doc.get("sub-rules") {
+            let groups = raw
+                .as_object()
+                .ok_or_else(|| invalid("invalid sub-rules"))?;
+            for (name, list) in groups {
+                let start = rules.len();
+                if name.is_empty()
+                    || name.len() > 256
+                    || start + list.as_array().map_or(0, Vec::len) > 100_000
+                {
+                    return Err(invalid("invalid sub-rule table"));
+                }
+                rules.extend(rules::compile(
+                    &serde_json::json!({"rules":list}),
+                    &resources,
+                )?);
+                tables.insert(name.clone(), start..rules.len());
+            }
+        }
+        for node in nodes.values() {
+            if let Node::Local(Route::Rematch {
+                table: Some(table), ..
+            }) = node
+                && !tables.contains_key(table)
+            {
+                return Err(invalid("missing rematch sub-rule table"));
+            }
+        }
         let rule_titles = doc["rules"]
             .as_array()
             .map(|items| {
@@ -531,13 +621,20 @@ impl Graph {
             Some("no_supported_nodes")
         };
         Ok(Self {
-            desktop: desktop::DesktopFronts::compile(doc.get("elysium-desktop-fronts"), allow_files, &public_nodes, &nodes)?,
+            desktop: desktop::DesktopFronts::compile(
+                doc.get("elysium-desktop-fronts"),
+                allow_files,
+                &public_nodes,
+                &nodes,
+            )?,
             local_rules: allow_files,
             groups,
             automatic,
             nodes,
             unusable_subscription,
             has_resolving_rules: rules.iter().any(|r| r.matcher.may_resolve()),
+            primary_count,
+            tables,
             rules,
             rule_titles,
             public_nodes,
@@ -552,9 +649,14 @@ impl Graph {
         name: &str,
         choices: &BTreeMap<String, String>,
         path: &mut BTreeSet<String>,
-        memo: &mut BTreeMap<String, Route>,
+        memo: &mut BTreeMap<String, (Route, usize)>,
     ) -> io::Result<Route> {
-        if let Some(found) = memo.get(name) {
+        // Memoization must not turn the depth bound into an ordering
+        // dependency when lower-numbered hops were resolved first.
+        if let Some((found, depth)) = memo.get(name) {
+            if path.len() + depth > 32 {
+                return Err(invalid("outbound route too deep"));
+            }
             return Ok(found.clone());
         }
         if path.len() >= 32 || !path.insert(name.into()) {
@@ -582,16 +684,49 @@ impl Graph {
                 route
             }
             _ => match self.nodes.get(name) {
+                Some(Node::Local(route)) => route.clone(),
+                #[cfg(world_clients)]
+                Some(Node::Front(front)) if front.via.is_some() => {
+                    let via = front.via.as_deref().unwrap();
+                    let previous = self.resolve(via, choices, path, memo)?;
+                    if matches!(previous, Route::Reject) && self.auto_in_chain(via, choices) {
+                        Route::Reject
+                    } else {
+                        front.through(previous)?
+                    }
+                }
                 Some(Node::Front(front)) => Route::Proxy {
                     front: front.transport()?,
                     landing: None,
                     udp: front.udp,
                 },
-                Some(Node::Landing { via, landing, udp }) => {
+                Some(Node::Landing {
+                    via,
+                    landing,
+                    udp,
+                    #[cfg(world_clients)]
+                    nested,
+                }) => {
                     let via_route = self.resolve(via, choices, path, memo)?;
                     if matches!(via_route, Route::Reject) && self.auto_in_chain(via, choices) {
                         path.remove(name);
                         return Ok(Route::Reject);
+                    }
+                    #[cfg(world_clients)]
+                    if matches!(
+                        via_route,
+                        Route::Proxy {
+                            landing: Some(_),
+                            ..
+                        }
+                    ) {
+                        let node = nested
+                            .as_ref()
+                            .ok_or_else(|| invalid("unsupported nested landing"))?;
+                        let route = node.through(via_route)?;
+                        path.remove(name);
+                        memo.insert(name.to_owned(), (route.clone(), 1 + memo[via].1));
+                        return Ok(route);
                     }
                     let Route::Proxy {
                         front,
@@ -614,16 +749,68 @@ impl Graph {
             },
         };
         path.remove(name);
-        memo.insert(name.into(), route.clone());
+        let next = choices
+            .get(name)
+            .map(String::as_str)
+            .or_else(|| self.nodes.get(name).and_then(Node::via));
+        let depth = 1 + next.and_then(|n| memo.get(n)).map_or(0, |(_, d)| *d);
+        memo.insert(name.into(), (route.clone(), depth));
         Ok(route)
     }
+    /// Only an unconfigured selector may replace an unusable default. Follow
+    /// nested selectors first, so a good child keeps its place in its parent.
+    /// None denotes an explicit policy, an automatic selector, or a fixed exit.
+    fn choose_default(
+        &self,
+        name: &str,
+        saved: &BTreeMap<String, String>,
+        selected: &mut BTreeMap<String, String>,
+        checked: &mut BTreeMap<String, Option<bool>>,
+        depth: usize,
+    ) -> Option<bool> {
+        match self.nodes.get(name) {
+            Some(Node::Local(_)) => return None,
+            Some(Node::Front(front)) if front.via.is_some() => return None,
+            Some(Node::Front(front)) => return Some(front.transport().is_ok()),
+            Some(Node::Unsupported("unsupported_fixed_exit") | Node::Landing { .. }) => {
+                return None;
+            }
+            Some(Node::Unsupported(_)) => return Some(false),
+            None => {}
+        }
+        let members = self.groups.get(name)?;
+        if depth >= 32 || saved.contains_key(name) || self.automatic.contains_key(name) {
+            return None;
+        }
+        if let Some(&state) = checked.get(name) {
+            return state;
+        }
+        checked.insert(name.to_owned(), None);
+        let mut state = self.choose_default(&members[0], saved, selected, checked, depth + 1);
+        if state == Some(false) {
+            for next in &members[1..] {
+                if self.choose_default(next, saved, selected, checked, depth + 1) == Some(true) {
+                    selected.insert(name.to_owned(), next.clone());
+                    state = Some(true);
+                    break;
+                }
+            }
+        }
+        checked.insert(name.to_owned(), state);
+        state
+    }
+
     fn auto_in_chain(&self, start: &str, choices: &BTreeMap<String, String>) -> bool {
         let mut name = start;
         for _ in 0..32 {
             if self.automatic.contains_key(name) {
                 return true;
             }
-            let Some(next) = choices.get(name) else {
+            let Some(next) = choices
+                .get(name)
+                .map(String::as_str)
+                .or_else(|| self.nodes.get(name).and_then(Node::via))
+            else {
                 return false;
             };
             name = next;
@@ -633,10 +820,20 @@ impl Graph {
 }
 
 impl Profile {
-    pub(crate) fn desktop_front(&self, client: std::net::IpAddr, target: &Target, address: Option<std::net::IpAddr>, udp: bool) -> Option<&str> {
+    pub(crate) fn desktop_front(
+        &self,
+        client: std::net::IpAddr,
+        target: &Target,
+        address: Option<std::net::IpAddr>,
+        udp: bool,
+    ) -> Option<&str> {
         self.graph.desktop.find(client, target, address, udp)
     }
-    pub(crate) fn desktop_alias(&self, client: std::net::IpAddr, target: &Target) -> Option<(&str, &str)> {
+    pub(crate) fn desktop_alias(
+        &self,
+        client: std::net::IpAddr,
+        target: &Target,
+    ) -> Option<(&str, &str)> {
         self.graph.desktop.alias_candidate(client, target)
     }
     pub(crate) async fn read_inputs(
@@ -681,7 +878,11 @@ impl Profile {
         .map_err(|_| io::Error::other("policy compiler stopped"))?
     }
 
-    fn from_graph(graph: Arc<Graph>, choices: &BTreeMap<String, String>, configured: Option<bool>) -> io::Result<Self> {
+    fn from_graph(
+        graph: Arc<Graph>,
+        choices: &BTreeMap<String, String>,
+        configured: Option<bool>,
+    ) -> io::Result<Self> {
         if choices.keys().any(|name| !graph.groups.contains_key(name)) {
             return Err(invalid("saved policy group is absent in candidate profile"));
         }
@@ -698,6 +899,10 @@ impl Profile {
                 _ => &members[0],
             };
             selections.insert(group.clone(), member.clone());
+        }
+        let mut checked = BTreeMap::new();
+        for group in graph.groups.keys() {
+            graph.choose_default(group, choices, &mut selections, &mut checked, 0);
         }
         for group in graph.automatic.keys() {
             // Offline compilation never issues a probe. Use the saved protected
@@ -727,7 +932,7 @@ impl Profile {
         // Even a currently dormant fixed exit must have a usable front. A
         // selector that points it at DIRECT cannot enter a published snapshot.
         for (name, node) in &graph.nodes {
-            if matches!(node, Node::Landing { .. }) {
+            if node.via().is_some() {
                 graph.resolve(name, &selections, &mut path, &mut memo)?;
             }
         }
@@ -749,15 +954,24 @@ impl Profile {
     }
 
     pub(crate) fn standby(&self) -> Option<Arc<crate::preconnect::Standby>> {
-        self.standby.read().expect("standby setting poisoned").pool.clone()
+        self.standby
+            .read()
+            .expect("standby setting poisoned")
+            .pool
+            .clone()
     }
     pub(crate) fn preconnect_override(&self) -> Option<bool> {
-        self.standby.read().expect("standby setting poisoned").configured
+        self.standby
+            .read()
+            .expect("standby setting poisoned")
+            .configured
     }
     pub(crate) fn set_preconnect(&self, enabled: bool) -> bool {
         let mut setting = self.standby.write().expect("standby setting poisoned");
         setting.configured = Some(enabled);
-        if setting.pool.is_some() == enabled { return false; }
+        if setting.pool.is_some() == enabled {
+            return false;
+        }
         if let Some(old) = setting.pool.take() {
             old.retire();
         } else {
@@ -840,7 +1054,11 @@ impl Profile {
         &self.graph.groups
     }
     pub(crate) fn with_selections(&self) -> io::Result<Self> {
-        Self::from_graph(self.graph.clone(), &self.selections, self.preconnect_override())
+        Self::from_graph(
+            self.graph.clone(),
+            &self.selections,
+            self.preconnect_override(),
+        )
     }
     pub(crate) fn nodes(&self) -> &BTreeMap<String, Value> {
         &self.graph.public_nodes
@@ -895,7 +1113,7 @@ impl Profile {
         for (group, member) in &self.selections {
             if group == "GLOBAL"
                 || self.graph.automatic.contains_key(group)
-                || !matches!(self.graph.nodes.get(member), Some(Node::Landing { .. }))
+                || self.graph.nodes.get(member).and_then(Node::via).is_none()
             {
                 continue;
             }
@@ -921,7 +1139,7 @@ impl Profile {
             }
             if let Some(next) = self.selections.get(name) {
                 name = next;
-            } else if let Some(Node::Landing { via, .. }) = self.graph.nodes.get(name) {
+            } else if let Some(via) = self.graph.nodes.get(name).and_then(Node::via) {
                 name = via;
             } else {
                 break;
@@ -939,28 +1157,50 @@ impl Profile {
         self.graph.fingerprint
     }
 
-    pub(crate) fn diagnostic_node_ids(&self, profile_id: &str) -> BTreeMap<&str, crate::path_events::NodeId> {
-        self.graph.nodes.iter().filter_map(|(name, node)| {
-            matches!(node, Node::Front(_) | Node::Landing { .. }).then(||
-                (name.as_str(), crate::path_events::node_id(profile_id, &self.graph.fingerprint, name)))
-        }).collect()
+    pub(crate) fn diagnostic_node_ids(
+        &self,
+        profile_id: &str,
+    ) -> BTreeMap<&str, crate::path_events::NodeId> {
+        self.graph
+            .nodes
+            .iter()
+            .filter_map(|(name, node)| {
+                matches!(node, Node::Front(_) | Node::Landing { .. }).then(|| {
+                    (
+                        name.as_str(),
+                        crate::path_events::node_id(profile_id, &self.graph.fingerprint, name),
+                    )
+                })
+            })
+            .collect()
     }
 
-    pub(crate) fn diagnostic_path(&self, profile_id: &str, route: &Route, chain: &[String]) -> crate::path_events::Path {
+    pub(crate) fn diagnostic_path(
+        &self,
+        profile_id: &str,
+        route: &Route,
+        chain: &[String],
+    ) -> crate::path_events::Path {
         let mut path = crate::path_events::Path::from_route(Some(route));
-        let Route::Proxy { udp, .. } = route else { return path };
+        let Route::Proxy { udp, .. } = route else {
+            return path;
+        };
         let mut front_disabled = false;
         let mut landing_disabled = false;
         for name in chain {
             let id = || crate::path_events::node_id(profile_id, &self.graph.fingerprint, name);
             match self.graph.nodes.get(name) {
+                Some(Node::Front(node)) if node.via.is_some() => {
+                    path.landing.get_or_insert_with(id);
+                    landing_disabled |= !node.udp;
+                }
                 Some(Node::Front(node)) => {
                     path.front = Some(id());
                     front_disabled = !node.udp;
                 }
                 Some(Node::Landing { udp, .. }) => {
-                    path.landing = Some(id());
-                    landing_disabled = !udp;
+                    path.landing.get_or_insert_with(id);
+                    landing_disabled |= !udp;
                 }
                 _ => (),
             }
@@ -1001,15 +1241,26 @@ impl Profile {
     }
 
     pub(crate) fn decision_details(
-        &self, target: &Target, address: Option<std::net::IpAddr>, source: ProcessOrigin,
+        &self,
+        target: &Target,
+        address: Option<std::net::IpAddr>,
+        source: ProcessOrigin,
     ) -> (&str, &Route, RejectReason) {
         self.evaluate(target, address, source, AddressLookup::Unavailable)
             .unwrap_or(("REJECT", &Route::Reject, RejectReason::NoMatchingRule))
     }
 
-    pub(crate) fn decide_or_resolve(&self, target: &Target, address: Option<std::net::IpAddr>, source: ProcessOrigin) -> Option<(&str, &Route, RejectReason)> {
-        let lookup = if address.is_none() && target.domain().is_some()
-            && self.graph.has_resolving_rules && self.graph.dns.is_some() {
+    pub(crate) fn decide_or_resolve(
+        &self,
+        target: &Target,
+        address: Option<std::net::IpAddr>,
+        source: ProcessOrigin,
+    ) -> Option<(&str, &Route, RejectReason)> {
+        let lookup = if address.is_none()
+            && target.domain().is_some()
+            && self.graph.has_resolving_rules
+            && self.graph.dns.is_some()
+        {
             AddressLookup::Ask
         } else {
             AddressLookup::Unavailable
@@ -1023,41 +1274,88 @@ impl Profile {
         address: std::net::IpAddr,
         source: ProcessOrigin,
     ) -> (&str, &Route, RejectReason) {
-        self.evaluate(target,None,source,AddressLookup::Answer(address))
+        self.evaluate(target, None, source, AddressLookup::Answer(address))
             .unwrap_or(("REJECT", &Route::Reject, RejectReason::NoMatchingRule))
     }
 
-    pub(crate) fn explicitly_routes_private_ip(&self, target: &Target, source: ProcessOrigin) -> bool {
+    pub(crate) fn explicitly_routes_private_ip(
+        &self,
+        target: &Target,
+        source: ProcessOrigin,
+    ) -> bool {
         self.graph.local_rules
             && target.ip().is_some_and(|ip| {
                 crate::private_peer::is_private_unicast(ip)
                     && (ip.is_ipv4() || self.graph.dns.as_ref().is_none_or(|dns| dns.front_ipv6))
-                    && self.evaluate(target, Some(ip), source, AddressLookup::ExplicitPrivate)
+                    && self
+                        .evaluate(target, Some(ip), source, AddressLookup::ExplicitPrivate)
                         .is_some_and(|(_, route, _)| matches!(route, Route::Direct))
             })
     }
 
-    fn evaluate(&self,target:&Target,mut address:Option<std::net::IpAddr>,mut source:ProcessOrigin,
-        lookup:AddressLookup) -> Option<(&str, &Route, RejectReason)> {
+    fn evaluate(
+        &self,
+        target: &Target,
+        address: Option<std::net::IpAddr>,
+        source: ProcessOrigin,
+        lookup: AddressLookup,
+    ) -> Option<(&str, &Route, RejectReason)> {
+        let mut label = "";
+        let mut range = 0..self.graph.primary_count;
+        // Rematching changes only policy metadata. Keep all destination and
+        // process checks, and bound cycles without falling through to DIRECT.
+        for _ in 0..16 {
+            let result =
+                self.evaluate_table(target, address, source, lookup, label, range.clone())?;
+            let Route::Rematch { label: next, table } = result.1 else {
+                return Some(result);
+            };
+            if let Some(value) = next {
+                label = value;
+            }
+            if let Some(name) = table {
+                range = self.graph.tables[name].clone();
+            }
+        }
+        Some(("REJECT", &Route::Reject, RejectReason::NoMatchingRule))
+    }
+
+    fn evaluate_table(
+        &self,
+        target: &Target,
+        mut address: Option<std::net::IpAddr>,
+        mut source: ProcessOrigin,
+        lookup: AddressLookup,
+        label: &str,
+        range: std::ops::Range<usize>,
+    ) -> Option<(&str, &Route, RejectReason)> {
         let mut unknown: Option<&Route> = None;
         let mut conflict = false;
         let mut process_route: Option<&Route> = None;
-        for (rule, route) in self.graph.rules.iter().zip(&self.routes) {
+        for (rule, route) in self.graph.rules[range.clone()]
+            .iter()
+            .zip(&self.routes[range])
+        {
             if matches!(rule.matcher, rules::Matcher::ProcessName) {
                 // Determine ownership only when a process rule is reached. Reuse
                 // that answer until this decision is complete.
                 source = source.resolve();
             }
-            let mut matched = rule.matcher.test(target, address, source);
+            let mut matched = match &rule.matcher {
+                rules::Matcher::Rematch(values) if values.iter().any(|s| s == label) => Match::Yes,
+                _ => rule.matcher.test(target, address, source),
+            };
             if matches!(matched, Match::NeedsAddress) {
                 match lookup {
                     AddressLookup::Ask => return None,
-                    AddressLookup::Unavailable | AddressLookup::ExplicitPrivate => matched = Match::Unknown,
+                    AddressLookup::Unavailable | AddressLookup::ExplicitPrivate => {
+                        matched = Match::Unknown
+                    }
                     AddressLookup::Answer(ip) => {
                         // no-resolve rules preceding this point have already been
                         // evaluated without an address. Never replay them with it.
                         address = Some(ip);
-                        matched = rule.matcher.test(target,address,source);
+                        matched = rule.matcher.test(target, address, source);
                     }
                 }
             }

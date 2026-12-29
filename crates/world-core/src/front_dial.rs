@@ -12,6 +12,109 @@ use tokio_rustls::{TlsConnector, client::TlsStream};
 const STALLED_FRONT: Duration = Duration::from_secs(2);
 static RECOVERY_SLOTS: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(2);
 
+/// A connected datagram transport for one already-validated peer.
+pub(crate) enum DatagramSocket {
+    Socket(tokio::net::UdpSocket),
+    #[cfg(world_clients)]
+    Chained(Box<crate::udp_route::Framed>),
+}
+impl DatagramSocket {
+    pub(crate) async fn send(&self, packet: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Socket(s) => {
+                if s.send(packet).await? != packet.len() {
+                    return Err(io::ErrorKind::WriteZero.into());
+                }
+                Ok(())
+            }
+            #[cfg(world_clients)]
+            Self::Chained(flow) => flow.send(packet).await,
+        }
+    }
+    pub(crate) async fn recv(&self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Socket(s) => s.recv(buf).await,
+            #[cfg(world_clients)]
+            Self::Chained(flow) => {
+                let packet = flow.recv().await?;
+                let n = buf.len().min(packet.len());
+                buf[..n].copy_from_slice(&packet[..n]);
+                Ok(n)
+            }
+        }
+    }
+}
+
+impl crate::dns::provider_hosts::Endpoint {
+    pub(crate) fn chained(&self) -> bool {
+        #[cfg(world_clients)]
+        {
+            self.via.is_some()
+        }
+        #[cfg(not(world_clients))]
+        {
+            false
+        }
+    }
+    pub(crate) async fn datagrams(&self, peer: SocketAddr) -> io::Result<DatagramSocket> {
+        #[cfg(world_clients)]
+        if let Some(via) = &self.via {
+            let flow = crate::udp_route::Framed::chained(via, &peer.to_string().parse()?);
+            return Ok(DatagramSocket::Chained(Box::new(flow)));
+        }
+        let socket = tokio::net::UdpSocket::bind(if peer.is_ipv4() {
+            "0.0.0.0:0"
+        } else {
+            "[::]:0"
+        })
+        .await?;
+        socket.connect(peer).await?;
+        Ok(DatagramSocket::Socket(socket))
+    }
+
+    /// Apply the configured TLS identity to the selected transport. For a
+    /// direct front, retain the existing TCP/TLS address race and retry policy.
+    pub(crate) async fn stream(
+        &self,
+        peers: Vec<SocketAddr>,
+        security: Option<(&TlsConnector, &ServerName<'static>)>,
+    ) -> io::Result<crate::BoxStream> {
+        #[cfg(world_clients)]
+        if let Some(via) = &self.via {
+            let stream = Self::through(via, peers).await?;
+            return match security {
+                Some((connector, name)) => {
+                    Ok(Box::new(connector.connect(name.clone(), stream).await?))
+                }
+                None => Ok(stream),
+            };
+        }
+        match security {
+            Some((connector, name)) => Ok(Box::new(tls(peers, connector, name).await?)),
+            None => Ok(Box::new(tcp(peers).await?)),
+        }
+    }
+
+    #[cfg(world_clients)]
+    async fn through(via: &crate::Route, peers: Vec<SocketAddr>) -> io::Result<crate::BoxStream> {
+        use tokio::io::AsyncReadExt;
+        let racing = AtomicBool::new(false);
+        crate::address_race::connect(
+            peers,
+            crate::address_race::Path::Front(&racing),
+            |peer| async move {
+                let target = peer.to_string().parse()?;
+                let mut stream = crate::clients::chain::tunnel(via, target, false);
+                if stream.read_u8().await? != 1 {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                Ok(stream)
+            },
+        )
+        .await
+    }
+}
+
 pub(super) fn certificate_rejected(error: &io::Error) -> bool {
     matches!(
         error
@@ -320,6 +423,19 @@ pub(crate) async fn tls(
     connector: &TlsConnector,
     name: &ServerName<'static>,
 ) -> io::Result<TlsStream<TcpStream>> {
+    tls_on(peers, connector, name).await
+}
+
+// Keep the same address race, timeout and certificate handling for transports
+// that adapt TCP reads below TLS.
+pub(crate) async fn tls_on<S>(
+    peers: Vec<SocketAddr>,
+    connector: &TlsConnector,
+    name: &ServerName<'static>,
+) -> io::Result<TlsStream<S>>
+where
+    S: From<TcpStream> + tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
     let racing = AtomicBool::new(false);
     let attempt = |addr| {
         let racing = &racing;
@@ -328,7 +444,7 @@ pub(crate) async fn tls(
             if !racing.load(Ordering::Relaxed) {
                 crate::timing::stage("front-tls");
             }
-            connector.connect(name.clone(), stream).await
+            connector.connect(name.clone(), S::from(stream)).await
         }
     };
     let stream = match peers.first().copied() {

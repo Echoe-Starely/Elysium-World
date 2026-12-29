@@ -152,11 +152,40 @@ pub(crate) fn validate_provider(doc: &Value) -> io::Result<()> {
         let hosts = Hosts::new(raw)?;
         for node in doc["proxies"].as_array().into_iter().flatten() {
             if matches!(
-                node["type"].as_str(),
-                Some("trojan" | "hysteria2" | "hy2" | "vless" | "anytls")
-            ) && let Some(name) = node["server"].as_str()
-            {
-                hosts.binding(name, None, &BTreeMap::new())?;
+                node["type"]
+                    .as_str()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .as_deref(),
+                Some(
+                    "trojan"
+                        | "hysteria2"
+                        | "hy2"
+                        | "hysteria-2"
+                        | "vless"
+                        | "anytls"
+                        | "wireguard"
+                        | "wg"
+                        | "ssr"
+                        | "shadowsocksr"
+                        | "shadowsocks-r"
+                        | "snell"
+                        | "tuic"
+                        | "ss"
+                        | "shadowsocks"
+                        | "vmess"
+                        | "http"
+                        | "https"
+                        | "socks5"
+                )
+            ) {
+                if let Some(name) = node["server"].as_str() {
+                    hosts.binding(name, None, &BTreeMap::new())?;
+                }
+                for peer in node["peers"].as_array().into_iter().flatten() {
+                    if let Some(name) = peer["server"].as_str() {
+                        hosts.binding(name, None, &BTreeMap::new())?;
+                    }
+                }
             }
         }
     }
@@ -167,6 +196,8 @@ pub(crate) struct Endpoint {
     authority: String,
     pub binding: Option<Binding>,
     configured_private_peer: Option<SocketAddr>,
+    #[cfg(world_clients)]
+    pub(crate) via: Option<crate::Route>,
 }
 
 impl From<String> for Endpoint {
@@ -175,6 +206,8 @@ impl From<String> for Endpoint {
             authority,
             binding: None,
             configured_private_peer: None,
+            #[cfg(world_clients)]
+            via: None,
         }
     }
 }
@@ -183,7 +216,9 @@ impl Endpoint {
     // Called only for an administrator-configured front, never a provider entry.
     pub(crate) fn authorize_configured_literal(&mut self) {
         self.configured_private_peer = self.authority.parse::<Target>().ok().and_then(|target| {
-            let ip = target.ip().filter(|&ip| crate::private_peer::is_private_unicast(ip))?;
+            let ip = target
+                .ip()
+                .filter(|&ip| crate::private_peer::is_private_unicast(ip))?;
             Some(SocketAddr::new(ip, target.port()))
         });
     }
@@ -219,12 +254,26 @@ mod tests {
     #[tokio::test]
     async fn configured_private_peer_is_exact_and_dns_binding_does_not_inherit_it() {
         let mut endpoint = Endpoint::from("10.73.2.10:9401".to_owned());
-        assert_eq!(endpoint.resolve().await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(
+            endpoint.resolve().await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         endpoint.authorize_configured_literal();
-        assert_eq!(endpoint.resolve().await.unwrap(), ["10.73.2.10:9401".parse().unwrap()]);
+        assert_eq!(
+            endpoint.resolve().await.unwrap(),
+            ["10.73.2.10:9401".parse().unwrap()]
+        );
         endpoint.binding = Some(Binding::Addresses(vec!["10.73.2.11".parse().unwrap()]));
-        assert_eq!(endpoint.resolve().await.unwrap_err().kind(), io::ErrorKind::PermissionDenied);
-        for host in ["127.0.0.1:9401", "[::1]:9401", "[fdfe:dcba:9876::2]:9401", "private.example:9401"] {
+        assert_eq!(
+            endpoint.resolve().await.unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
+        for host in [
+            "127.0.0.1:9401",
+            "[::1]:9401",
+            "[fdfe:dcba:9876::2]:9401",
+            "private.example:9401",
+        ] {
             let mut endpoint = Endpoint::from(host.to_owned());
             endpoint.authorize_configured_literal();
             assert!(endpoint.configured_private_peer.is_none());
