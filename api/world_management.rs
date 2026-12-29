@@ -22,6 +22,8 @@ const SERVICE: &str = "/etc/init.d/elysium-world";
 const NETWORK_GUARD: &str = "/etc/init.d/elysium-world-guard";
 const READY: &str = "/tmp/elysium-world-control/ready";
 static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
+#[path = "world_profile_summary.rs"]
+mod profile_summary;
 #[path = "world_native_nodes.rs"]
 mod native_nodes;
 #[path = "world_log_events.rs"]
@@ -243,11 +245,13 @@ fn inspect(p: &Path) -> io::Result<Value> {
     serde_json::from_slice(&out).map_err(|_| refused("World profile was rejected"))
 }
 fn profile_value(p: &Profile, active: bool) -> Value {
-    let summary = inspect(Path::new(&p.source_file)).unwrap_or_else(|_| json!({}));
+    let result = profile_summary::read(Path::new(&p.source_file));
+    let summary = result.as_deref().unwrap_or(&Value::Null);
     let kind = if p.subscription_url(None).is_some() { "subscription" } else { "yaml" };
     json!({"name":p.name,"revision":p.revision.to_string(),"active":active,"kind":kind,
         "nodes":summary["nodes"].as_array().map_or(0,|v|v.len()),
-        "groups":summary["groups"].as_array().map_or(0,|v|v.len()),"status":"ready"})
+        "groups":summary["groups"].as_array().map_or(0,|v|v.len()),
+        "status":if result.is_ok() { "ready" } else { "error" }})
 }
 pub fn world_download_error(error: &io::Error) -> Option<&'static str> {
     subscription::error_code(error)
@@ -280,13 +284,24 @@ pub fn world_recover_interrupted_trial() -> io::Result<()> {
 pub fn world_boot_guard_required() -> io::Result<bool> {
     Ok(trial::effective(&state_path()?, &NativeCore.trial_file())?.is_some())
 }
+// A socket timeout or an in-flight profile switch is not a confirmed stop.
+// Propagate it so polling clients can retry without discarding their last view.
+fn read_runtime(
+    active: Option<&str>,
+    ready: bool,
+    read: impl FnOnce() -> io::Result<Value>,
+) -> io::Result<Option<Value>> {
+    let Some(id) = active.filter(|_| ready) else { return Ok(None) };
+    let live = read()?;
+    if live["active"].as_str() != Some(id) {
+        return Err(io::Error::other("World profile changed during read"));
+    }
+    Ok(Some(live))
+}
+
 pub fn world_status() -> io::Result<Value> {
     let s = read_state()?;
-    let runtime = if s.active.is_some() && Path::new(READY).exists() {
-        native_status().ok()
-    } else {
-        None
-    };
+    let runtime = read_runtime(s.active.as_deref(), Path::new(READY).try_exists()?, native_status)?;
     Ok(status_value(&s, runtime.as_ref()))
 }
 
@@ -336,7 +351,7 @@ pub fn world_source_text(id: &str) -> io::Result<Value> {
     let mut detail =
         json!({"schemaVersion":2,"source":id,"revision":profile.revision.to_string(),"content":text});
     detail["kind"] = json!(if url.is_some() { "subscription" } else { "yaml" });
-    if let Ok(summary) = inspect(Path::new(&profile.source_file)) {
+    if let Ok(summary) = profile_summary::summarize(text.as_bytes()) {
         detail["remoteNodeLists"] = json!(subscription::remote_providers(&summary).len());
     }
     if let Some(url) = url {
@@ -1117,7 +1132,7 @@ pub fn world_runtime_groups(
     offset: usize,
     limit: usize,
 ) -> io::Result<Value> {
-    let summary = active_summary(&read_state()?);
+    let summary = active_summary(&read_state()?)?;
     let (proxies,providers) = node_catalog(&native_status()?);
     Ok(native_nodes::Catalog::new(&proxies, &providers, &summary).groups(group_filter, offset, limit))
 }
@@ -1136,19 +1151,22 @@ fn provider_summaries(data: &Value) -> Vec<Value> {
             "behavior":v["behavior"],"status":if loaded {"ready"} else {"empty"},"nodeCount":nodes,"ruleCount":rules})
     }).collect()
 }
-fn active_summary(state: &State) -> Value {
-    state.profiles.iter().find(|p| Some(&p.id) == state.active.as_ref())
-        .and_then(|p| inspect(Path::new(&p.source_file)).ok()).unwrap_or_default()
+fn active_summary(state: &State) -> io::Result<std::sync::Arc<Value>> {
+    match state.profiles.iter().find(|p| Some(&p.id) == state.active.as_ref()) {
+        Some(p) => profile_summary::read(Path::new(&p.source_file)),
+        None => Ok(Default::default()),
+    }
 }
 pub fn world_dashboard() -> io::Result<Value> {
     let s = read_state()?;
     let active = s.active.clone();
     let profile = s.profiles.iter().find(|p| Some(&p.id) == active.as_ref());
-    let summary = active_summary(&s);
-    let live = active.as_deref().and_then(|id| {
-        native_status().ok().filter(|status| status["active"].as_str() == Some(id))
-    });
+    let summary = active_summary(&s)?;
+    let live = read_runtime(active.as_deref(), Path::new(READY).try_exists()?, native_status)?;
     let status = live.as_ref().unwrap_or(&Value::Null);
+    if active.is_some() && !status["rules"].is_array() {
+        return Err(io::Error::other("World rules unavailable"));
+    }
     let (proxies,providers) = node_catalog(status);
     let groups = native_nodes::Catalog::new(&proxies,&providers,&summary).groups(None,0,200);
     let nodes = summary["nodes"].as_array().cloned().unwrap_or_default();
@@ -1213,7 +1231,7 @@ pub fn world_nodes(
     q: &str,
     _group: &str,
 ) -> io::Result<Value> {
-    let v = inspect(Path::new(&stored_profile(id)?.source_file))?;
+    let v = profile_summary::read(Path::new(&stored_profile(id)?.source_file))?;
     let mut n = v["nodes"].as_array().cloned().unwrap_or_default();
     n.retain(|x| {
         q.is_empty()
@@ -1492,6 +1510,16 @@ mod transition_tests {
         assert_eq!(runtime.mode().unwrap(), "rule");
         assert_eq!(runtime.patches.borrow().as_slice(), ["direct", "rule", "rule"]);
         assert_eq!(runtime.starts.borrow().as_slice(), [Some("old".into())]);
+    }
+
+    #[test]
+    fn a_failed_live_read_is_never_a_confirmed_stop_or_empty_dashboard() {
+        assert!(read_runtime(None, true, || unreachable!()).unwrap().is_none());
+        assert!(read_runtime(Some("A"), false, || unreachable!()).unwrap().is_none());
+        assert!(read_runtime(Some("A"), true, || Err(io::ErrorKind::TimedOut.into())).is_err());
+        assert!(read_runtime(Some("A"), true, || Ok(json!({"active":"B"}))).is_err());
+        let confirmed = json!({"active":"A","rules":[]});
+        assert_eq!(read_runtime(Some("A"), true, || Ok(confirmed.clone())).unwrap(), Some(confirmed));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { nativeLogo } from "../services/nativeLogo";
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
+import { computed, onBeforeMount, onBeforeUnmount, onMounted, reactive, ref, watch } from "vue";
 import type {
   AuthSession, WorldAction, WorldConfigSource, WorldDashboard, WorldLogs, WorldProfile,
   WorldProxyMode, WorldStatus, WorldTask, WorldYamlDiagnostic, WorldYamlValidation,
@@ -18,6 +18,7 @@ import WorldConnectionDiagnostics from "../components/WorldConnectionDiagnostics
 import WorldRecentDials from "../components/WorldRecentDials.vue";
 import { pathEventRows } from "../services/worldPathEvents";
 import { worldGateway as gateway } from "../services/worldGateway";
+import { createWorldRead } from "../services/worldRead";
 import { GatewayHttpError } from "../services/authGateway";
 import { providerFailureMessage, providerRefreshErrorMessage, worldErrorMessage, worldGlobalModeIssueMessage } from "../services/worldErrors";
 import { worldPreconnectDraft } from "../services/worldPreconnectDraft";
@@ -50,7 +51,8 @@ const profiles = ref<WorldProfile[]>([]);
 const dashboard = ref<WorldDashboard>();
 const localSelectionRevision = ref(0);
 const selecting = reactive(new Map<string, string>());
-let dashboardRead = 0;
+const panelShown = computed(() => active.value === "dashboard" || active.value === "rules");
+const profilesReady = ref(false);
 const scheduleProbe = createWorldProbeScheduler();
 // A member may dial through any other selector. The public catalog does not
 // expose every dialer dependency, so bind manual samples to all observed choices.
@@ -78,7 +80,6 @@ const loadingLogs = ref(false);
 const selectedProfile = ref("");
 const loading = ref(false);
 const busy = ref(false);
-const refreshQueued = ref(false);
 const error = ref("");
 const pendingMode = ref<WorldProxyMode>();
 const modeError = ref("");
@@ -87,7 +88,16 @@ const modeFeedback = computed(() => {
   const issue = status.value?.mode === "rule" && worldGlobalModeIssueMessage(status.value.globalModeIssue);
   return issue ? "全局模式未能恢复，当前使用规则模式。" + issue : "";
 });
-const refreshError = ref("");
+const profilesError = ref("");
+const panelError = ref("");
+// A background list failure says nothing about the running service or its
+// rules. Surface it only where a profile is needed, including activation.
+const refreshError = computed(() => {
+  if (panelShown.value && panelError.value) return panelError.value;
+  if (active.value === "subscriptions" || active.value === "dashboard"
+      || (active.value === "home" && status.value && !status.value.enabled)) return profilesError.value;
+  return "";
+});
 const statusFailures = ref(0);
 const statusAuthError = ref("");
 const failureLimit = 3;
@@ -129,13 +139,28 @@ function setPreset(draft: ReturnType<typeof newPreset>, revision?: string) {
   manualPreset.value = false;
 }
 watch(() => props.session?.csrfToken, () => {
+  invalidateReads();
+  cancelEditorRead();
+  validation?.abort();
+  logPoller.invalidate();
+  logs.value = undefined;
+  logError.value = "";
+  editors.clear();
   setPreset(newPreset());
-  editors.delete(presetId);
+  importName.value = subscriptionUrl.value = "";
+  editedName.value = selectedProfile.value = "";
+  profiles.value = [];
+  profilesReady.value = false;
+  profilesError.value = panelError.value = editorError.value = "";
+  error.value = notice.value = modeError.value = "";
+  ruleFilter.value = logFilter.value = "";
+  selecting.clear();
   status.value = undefined;
   dashboard.value = undefined;
   statusFailures.value = 0;
   statusAuthError.value = "";
   resumePolling();
+  if (active.value === "logs") void logPoller.refresh();
 });
 const editors = reactive(new Map<string, { source: WorldConfigSource; draft: string }>());
 const editorLoading = ref(false);
@@ -143,16 +168,17 @@ const editorError = ref("");
 type YamlFeedback = { status: "idle" | "checking" | "valid" | "unavailable" }
   | { status: "invalid"; message: string };
 const yamlFeedback = ref<YamlFeedback>({ status: "idle" });
-let sourceRequest = 0;
+let sourceRead: AbortController | undefined;
 let validation: AbortController | undefined;
 let poll: number | undefined;
 let mounted = true;
 
 const canWrite = computed(() => !props.preview
   && !!props.session?.csrfToken && props.session.capabilities.includes("network.write")
-  && !!status.value && !status.value.safeMode && !statusAuthError.value);
+  && !!status.value && !status.value.safeMode && !statusAuthError.value && !statusFailures.value);
 const canSelect = computed(() => canWrite.value && !busy.value);
 const writable = computed(() => canSelect.value && !selecting.size);
+const canToggle = computed(() => writable.value && (status.value?.enabled || (profilesReady.value && !profilesError.value)));
 const currentProfile = computed(() => profiles.value.find(item => item.name === selectedProfile.value));
 const profileOptions = computed(() => profiles.value.map(({ name }) => ({ value: name, label: name })));
 const running = computed(() => status.value?.active === true);
@@ -175,7 +201,7 @@ const subscriptionUsage = computed(() => {
 });
 const subscriptionsShown = computed(() => active.value === "subscriptions" && props.visible !== false);
 const editorDirty = computed(() => !!editor.value && editor.value.draft !== sourceText(editor.value.source));
-const editorWritable = computed(() => writable.value && !editorLoading.value && !editorError.value);
+const editorWritable = computed(() => writable.value && profilesReady.value && !editorLoading.value && !editorError.value);
 const preconnectDraft = computed(() => {
   const current = editor.value;
   return current && current.source.kind !== "subscription" ? worldPreconnectDraft(current.draft) : undefined;
@@ -229,21 +255,98 @@ const filteredLogs = computed(() => {
     .filter(source => source.lines.length);
 });
 
-async function refreshDashboard() {
-  const request = ++dashboardRead;
-  const latest = await gateway.dashboard();
-  if (mounted && request === dashboardRead && !selecting.size && status.value?.active) {
-    dashboard.value = latest;
+function sessionError(cause: unknown) {
+  if (!(cause instanceof GatewayHttpError) || ![401, 403].includes(cause.status)) return false;
+  if (cause.status === 401 && props.visible !== false) emit("sessionExpired");
+  return true;
+}
+
+function chooseCurrentProfile() {
+  const current = status.value?.profile;
+  if (running.value && current) selectedProfile.value = current;
+  else if (!currentProfile.value) {
+    selectedProfile.value = current ?? profiles.value.find(item => item.active)?.name ?? profiles.value[0]?.name ?? "";
   }
 }
 
-// One timer for both periodic reads and retries. A slow response must not
-// queue a second poll or cause a burst of requests when the page returns.
+function matchesStatus(view: WorldDashboard, state: WorldStatus) {
+  return state.active && view.active !== false
+    && (view.profile === undefined || view.profile === state.profile)
+    && (view.revision === undefined || state.revision === undefined || view.revision === state.revision)
+    && (view.mode === undefined || view.mode === state.mode);
+}
+
+let panelUpdated = 0;
+const panelRead = createWorldRead(async signal => {
+  // On a restored dashboard or rules tab, start both HTTP requests together.
+  // Only commit the panel once we know which profile the router is running.
+  const [view] = await Promise.all([gateway.dashboard(signal), !status.value ? stateRead.refresh() : undefined]);
+  return view;
+}, view => {
+  const state = status.value;
+  if (!state?.active || selecting.size) return;
+  // A switch between the two reads must not apply another profile's groups.
+  if (!matchesStatus(view, state) || (!view.rules && (dashboard.value?.rules || active.value === "rules"))) {
+    throw new Error("World 面板状态未确认");
+  }
+  dashboard.value = view;
+  panelUpdated = performance.now();
+  panelError.value = "";
+}, cause => {
+  sessionError(cause);
+  panelError.value = dashboard.value
+    ? "面板更新失败，当前显示上次读取的内容。正在重试。"
+    : "暂时无法读取面板，正在重试。";
+  schedulePoll();
+});
+
+const stateRead = createWorldRead(gateway.status, state => {
+  const previous = status.value;
+  if (!state.active || (previous && (previous.profile !== state.profile || previous.revision !== state.revision
+      || previous.mode !== state.mode))) {
+    panelRead.invalidate();
+    dashboard.value = undefined;
+    panelError.value = "";
+  }
+  status.value = state;
+  statusFailures.value = 0;
+  statusAuthError.value = "";
+  chooseCurrentProfile();
+  if (panelShown.value) void refreshDashboard();
+}, cause => {
+  if (sessionError(cause)) statusAuthError.value = worldErrorMessage(cause);
+  else statusFailures.value++;
+});
+
+const profilesRead = createWorldRead(gateway.profiles, result => {
+  profiles.value = result.profiles;
+  profilesReady.value = true;
+  profilesError.value = "";
+  if (editedName.value !== presetId && !editedProfile.value) {
+    editedName.value = profiles.value.find(item => item.active)?.name ?? presetId;
+  }
+  chooseCurrentProfile();
+}, cause => {
+  profilesError.value = sessionError(cause) ? worldErrorMessage(cause)
+    : profilesReady.value ? "配置列表更新失败，当前显示上次读取的列表。正在重试。"
+      : "暂时无法读取配置列表，正在重试。";
+  schedulePoll();
+});
+
+function refreshDashboard() {
+  if (!mounted || props.preview || !running.value || selecting.size || statusAuthError.value) return;
+  return panelRead.refresh();
+}
+
+// Status owns the polling clock. Profile parsing and the panel have independent
+// single-flight reads so slow or failed requests never hold up the home switch.
 function schedulePoll() {
   window.clearTimeout(poll);
   if (!mounted || props.preview || props.visible === false || document.hidden) return;
   const retry = statusFailures.value > 0 && statusFailures.value < failureLimit;
-  poll = window.setTimeout(resumePolling, retry ? 2000 : 8000);
+  const missing = !statusFailures.value && !statusAuthError.value
+    && ((!profilesReady.value && profilesError.value) || (panelShown.value && panelError.value));
+  poll = window.setTimeout(resumePolling, retry || missing ? 2000 : 8000);
 }
 
 function resumePolling() {
@@ -253,63 +356,28 @@ function resumePolling() {
   else void refresh();
 }
 
+let refreshVersion = 0;
+function invalidateReads() {
+  refreshVersion++;
+  stateRead.invalidate();
+  panelRead.invalidate();
+  profilesRead.invalidate();
+  loading.value = false;
+}
+
 async function refresh() {
   if (!mounted || props.preview) return;
-  if (loading.value) {
-    refreshQueued.value = true;
-    return;
-  }
   window.clearTimeout(poll);
+  const version = refreshVersion;
   loading.value = true;
-  const session = props.session?.csrfToken;
-  try {
-    const [state, sources] = await Promise.allSettled([gateway.status(), gateway.profiles()]);
-    if (!mounted || session !== props.session?.csrfToken || refreshQueued.value) return;
-    // A failed read says nothing about the switch. Keep the last confirmed
-    // snapshot, including the selected profile and the dashboard.
-    if (state.status === "fulfilled") {
-      status.value = state.value;
-      statusFailures.value = 0;
-      statusAuthError.value = "";
-    } else if (state.reason instanceof GatewayHttpError && [401, 403].includes(state.reason.status)) {
-      statusAuthError.value = worldErrorMessage(state.reason);
-      if (state.reason.status === 401 && props.visible !== false) emit("sessionExpired");
-      return;
-    } else {
-      statusFailures.value++;
-    }
-    if (sources.status === "fulfilled") {
-      profiles.value = sources.value.profiles;
-      if (editedName.value !== presetId && !editedProfile.value) editedName.value = profiles.value.find(item => item.active)?.name ?? presetId;
-    }
-    if (state.status === "rejected") {
-      if (sources.status === "rejected" && sources.reason instanceof GatewayHttpError
-          && [401, 403].includes(sources.reason.status)) throw sources.reason;
-      return;
-    }
-    if (!state.value.active) {
-      dashboardRead++;
-      dashboard.value = undefined;
-    }
-    if (sources.status === "rejected") throw sources.reason;
-    const nextStatus = state.value;
-    const nextProfiles = sources.value;
-    const wanted = nextStatus.profile ?? nextProfiles.profiles.find(item => item.active)?.name ?? nextProfiles.profiles[0]?.name ?? "";
-    if (nextStatus.active || !profiles.value.some(item => item.name === selectedProfile.value)) selectedProfile.value = wanted;
-    if (nextStatus.active && (active.value === "dashboard" || active.value === "rules")) {
-      await refreshDashboard();
-    }
-    refreshError.value = "";
-  } catch (cause) {
-    refreshError.value = worldErrorMessage(cause);
-    if (cause instanceof GatewayHttpError && cause.status === 401 && props.visible !== false) emit("sessionExpired");
-  } finally {
-    loading.value = false;
-    if (refreshQueued.value) {
-      refreshQueued.value = false;
-      void refresh();
-    } else schedulePoll();
-  }
+  const state = stateRead.refresh().finally(() => {
+    if (version === refreshVersion) schedulePoll();
+  });
+  if (!status.value && panelShown.value) void panelRead.refresh();
+  const sources = profilesRead.refresh().finally(() => {
+    if (version === refreshVersion) loading.value = false;
+  });
+  await Promise.all([state, sources]);
 }
 
 async function waitTask(initial: WorldTask | null, onFailure?: (task: WorldTask) => void) {
@@ -339,6 +407,7 @@ async function action(command: WorldAction, success = "") {
     const response = await gateway.action(command, props.session?.csrfToken ?? "");
     const { ok } = await waitTask(response.task);
     notice.value = ok ? success : "";
+    invalidateReads();
     await refresh();
     return ok;
   } catch (cause) {
@@ -351,7 +420,7 @@ async function action(command: WorldAction, success = "") {
 }
 
 async function toggle() {
-  if (statusFailures.value || !writable.value) return;
+  if (!canToggle.value) return;
   // The live heading and switch both come from the next confirmed read.
   // A task receipt alone must not announce a change while that read is pending.
   if (status.value?.enabled) await action({ action: "disable" });
@@ -386,13 +455,13 @@ async function selectNode(group: string, target: string) {
   const current = dashboard.value?.groups.find(item => item.name === group);
   if (!current || current.now === target || !canSelect.value || selecting.has(group)) return;
   selecting.set(group, target);
-  dashboardRead++;
+  panelRead.invalidate();
   error.value = "";
   notice.value = "";
   try {
-    const { receipt } = await gateway.select(group, target, props.session?.csrfToken ?? "");
     const view = dashboard.value;
-    if (mounted && view && view.profile === receipt.active) {
+    const { receipt } = await gateway.select(group, target, props.session?.csrfToken ?? "");
+    if (mounted && view && view === dashboard.value && view.profile === receipt.active) {
       localSelectionRevision.value++;
       for (const item of view.groups) {
         if (item.name === group) item.now = item.selected = receipt.member;
@@ -408,9 +477,7 @@ async function selectNode(group: string, target: string) {
     }
   } finally {
     selecting.delete(group);
-    if (mounted && !selecting.size) void refreshDashboard().catch(cause => {
-      if (mounted) refreshError.value = worldErrorMessage(cause);
-    });
+    if (mounted && !selecting.size) void refreshDashboard();
   }
 }
 
@@ -431,7 +498,10 @@ async function writeSource(
     if (!response) { notice.value = ""; return false; }
     const result = await waitTask(response.task, onFailure);
     notice.value = result.ok ? (typeof success === "string" ? success : success(result.receipt)) : "";
-    if (result.ok) await refresh();
+    if (result.ok) {
+      invalidateReads();
+      await refresh();
+    }
     return result.ok;
   } catch (cause) {
     notice.value = "";
@@ -502,25 +572,64 @@ function sourceText(source: WorldConfigSource) {
   return source.kind === "subscription" ? source.url ?? "" : source.content;
 }
 
-async function loadEditor(useLatestRevision = false, resetDraft = false) {
+function cancelEditorRead() {
+  sourceRead?.abort();
+  sourceRead = undefined;
+  editorLoading.value = false;
+}
+
+async function refreshSubscriptions() {
+  const before = editedProfile.value;
+  await refresh();
+  if (before && !profilesError.value && before.name === editedName.value
+      && before.revision === editedProfile.value?.revision) await loadEditor("check");
+}
+
+async function loadEditor(mode: "ensure" | "check" | "rebase" | "reset" = "ensure") {
+  const resetDraft = mode === "reset";
+  const useLatestRevision = mode === "rebase" || resetDraft;
   const name = editedName.value;
   const token = props.session?.csrfToken;
-  if (!name || !token || props.preview || !subscriptionsShown.value) return;
+  if (!name || !token || props.preview || !subscriptionsShown.value || !profilesReady.value) return;
+  const expected = editedProfile.value?.revision;
+  const current = editors.get(name);
+  const isPreset = name === presetId && !manualPreset.value;
+  if (!useLatestRevision) {
+    if (sourceRead) return;
+    const revision = isPreset ? presetRevision.value : current?.source.revision;
+    if (mode === "ensure" && revision && expected === revision && !editorError.value) return;
+    if (isPreset && presetDirty.value && revision !== expected) {
+      editorError.value = "预设已在其他页面更改。草稿已保留，请重新读取后再编辑。";
+      return;
+    }
+  }
+  cancelEditorRead();
+  editorError.value = "";
   if (name === presetId && !presetProfile.value) {
     if (resetDraft || !presetDirty.value) setPreset(newPreset());
-    editorError.value = "";
+    editors.delete(name);
     return;
   }
-  const request = ++sourceRequest;
+  if (!expected) return;
+  const controller = new AbortController();
+  sourceRead = controller;
   editorLoading.value = true;
-  editorError.value = "";
   try {
-    const source = await gateway.source(name, token);
-    if (request !== sourceRequest) return;
+    const source = await gateway.source(name, token, controller.signal);
+    if (controller.signal.aborted || name !== editedName.value || token !== props.session?.csrfToken) return;
+    if (source.source !== name || (!useLatestRevision && source.revision !== expected)) {
+      editorError.value = "配置版本已变化，请刷新配置列表。";
+      return;
+    }
     if (name === presetId) {
       const parsed = source.kind === "subscription" ? undefined : readPreset(source.content);
-      if (presetDirty.value && !resetDraft && (!parsed || presetRevision.value !== source.revision)) {
+      if (presetDirty.value && !resetDraft && (!parsed || presetRevision.value !== source.revision
+          || JSON.stringify(parsed) !== originalPreset.value)) {
         editorError.value = "预设已在其他页面更改。草稿已保留，请重新读取后再编辑。";
+        return;
+      }
+      if (parsed && !resetDraft && current && current.draft !== sourceText(current.source)) {
+        editorError.value = "配置已变为预设。请先复制草稿，再还原到最新配置。";
         return;
       }
       manualPreset.value = !parsed;
@@ -530,13 +639,12 @@ async function loadEditor(useLatestRevision = false, resetDraft = false) {
         return;
       }
     }
-    const current = editors.get(name);
     if (!resetDraft && current && current.draft !== sourceText(current.source)) {
       if ((source.kind === "subscription") !== (current.source.kind === "subscription")) {
         editorError.value = "来源类型已变化，草稿已保留。请先复制草稿，再还原到最新配置。";
         return;
       }
-      if (!useLatestRevision && current.source.revision !== source.revision) {
+      if (!useLatestRevision && (current.source.revision !== source.revision || sourceText(current.source) !== sourceText(source))) {
         editorError.value = "配置已被其他操作更新。重新读取最新版本后可保留草稿继续编辑。";
         return;
       }
@@ -545,29 +653,34 @@ async function loadEditor(useLatestRevision = false, resetDraft = false) {
       editors.set(name, { source, draft: sourceText(source) });
     }
   } catch (cause) {
-    if (request === sourceRequest) editorError.value = worldErrorMessage(cause);
+    if (!controller.signal.aborted) {
+      sessionError(cause);
+      editorError.value = worldErrorMessage(cause);
+    }
   } finally {
-    if (request === sourceRequest) editorLoading.value = false;
+    if (sourceRead === controller) {
+      sourceRead = undefined;
+      editorLoading.value = false;
+    }
   }
 }
 
-// The tab may have reopened while the router was still processing the save.
-// Read the committed revision when it changes, without discarding local edits.
-watch(() => presetProfile.value?.revision, revision => {
-  if (subscriptionsShown.value && editedName.value === presetId && revision !== presetRevision.value
-      && !busy.value && !presetDirty.value && !manualPreset.value) void loadEditor();
-});
-
-watch([editedName, subscriptionsShown, () => props.session?.csrfToken], ([name], [previous]) => {
-  sourceRequest += 1;
-  editorLoading.value = false;
-  editorError.value = "";
-  if (name !== previous) {
-    const last = editors.get(previous);
-    if (last && last.draft === sourceText(last.source)) editors.delete(previous);
-  }
-  void loadEditor();
-});
+// Leaving a menu does not invalidate its editor or an in-flight read. A change
+// of source, revision or session does. Keep drafts in this component only.
+watch([editedName, () => editedProfile.value?.revision, subscriptionsShown, profilesReady, busy],
+  ([name, revision, shown, ready], [previous, oldRevision]) => {
+    if (name !== previous || revision !== oldRevision) {
+      cancelEditorRead();
+      editorError.value = "";
+    }
+    if (name !== previous) {
+      const last = editors.get(previous);
+      if (last && last.draft === sourceText(last.source)) editors.delete(previous);
+    }
+    // A deliberate profile selection rechecks the source: older OS migrations
+    // can add routing rules without bumping the stored revision.
+    if (shown && ready && !busy.value) void loadEditor(name !== previous ? "check" : "ensure");
+  });
 
 function syntaxHint(result: WorldYamlDiagnostic) {
   const position = result.line ? `第 ${result.line} 行${result.column ? `，第 ${result.column} 列` : ""}` : "";
@@ -648,7 +761,7 @@ async function saveEditor() {
     });
     if (!ok) return;
   }
-  if (name === editedName.value && subscriptionsShown.value) await loadEditor(true, true);
+  if (name === editedName.value && subscriptionsShown.value) await loadEditor('reset');
   else editors.delete(name);
 }
 
@@ -728,6 +841,7 @@ async function savePreset() {
     return;
   }
   setPreset(normalized, savedRevision);
+  if (editedName.value === presetId) editorError.value = "";
   if (!running.value) selectedProfile.value = presetId;
 }
 
@@ -782,22 +896,25 @@ async function refreshLogsAndCounters() {
 
 watch(active, value => {
   writeApplicationTab("world", value);
-  if (value === "dashboard" || value === "rules") void refresh();
+  if (panelShown.value && (!dashboard.value || panelError.value || performance.now() - panelUpdated > 8000
+      || (value === "rules" && !dashboard.value.rules))) void refreshDashboard();
   if (value === "logs") void logPoller.refresh();
 });
 watch(() => props.visible, value => {
   resumePolling();
   if (value && active.value === "logs") void logPoller.refresh();
 });
+onBeforeMount(resumePolling);
 onMounted(() => {
   document.addEventListener("visibilitychange", resumePolling);
-  resumePolling();
   logPoller.start();
   if (active.value === "logs") void logPoller.refresh();
 });
 onBeforeUnmount(() => {
   mounted = false;
-  sourceRequest += 1;
+  invalidateReads();
+  cancelEditorRead();
+  validation?.abort();
   logPoller.stop();
   document.removeEventListener("visibilitychange", resumePolling);
   window.clearTimeout(poll);
@@ -813,21 +930,21 @@ onBeforeUnmount(() => {
         <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
         <div class="world-layout world-layout--standard">
           <OsGlass class="card world-home-card">
-            <div class="world-run-state" :aria-busy="statusFailures > 0 || busy || undefined">
+            <div class="world-run-state" :aria-busy="!status || statusFailures > 0 || busy || undefined">
               <img class="world-power-logo" :src="worldLogo[theme]" alt="" draggable="false">
               <div><strong aria-live="polite">{{ !status ? (statusWarning ? "状态未知" : "正在检查") : status.safeMode ? "恢复模式" : running ? "运行中" : status.enabled ? "已启用，内核未运行" : "已关闭" }}</strong>
                 <small>{{ status?.profile || (status ? "没有已启用的配置" : "—") }}</small></div>
               <ActionButton v-if="status" plain class="world-switch" role="switch" aria-label="启用 World"
                 :aria-checked="status.enabled"
-                :disabled="!writable || statusFailures > 0" :action="toggle"><span></span></ActionButton>
+                :disabled="!canToggle" :action="toggle"><span></span></ActionButton>
             </div>
             <div class="world-outlet"><dl><dt>当前配置</dt><dd>{{ status?.profile || "—" }}</dd></dl>
-              <span class="world-chip" :data-status="running ? 'ready' : 'diagnostic'">{{ !status ? "待检测" : running ? "内核就绪" : "未启动" }}</span></div>
+              <span v-if="status" class="world-chip" :data-status="running ? 'ready' : 'diagnostic'">{{ running ? "内核就绪" : "未启动" }}</span></div>
           </OsGlass>
           <OsGlass class="card world-home-card">
             <h2>代理模式</h2>
             <p id="world-mode-feedback" class="world-mode-feedback" role="status">{{ modeFeedback }}</p>
-            <div class="world-modes" role="group" aria-label="代理模式">
+            <div class="world-modes" role="group" aria-label="代理模式" :aria-busy="!status || statusFailures > 0 || undefined">
               <button v-for="mode in modes" :key="mode.value" class="world-tile world-choice" type="button"
                 :aria-pressed="running && status?.mode === mode.value" :aria-describedby="mode.value === 'global' && modeFeedback ? 'world-mode-feedback' : undefined"
                 :aria-busy="pendingMode === mode.value || undefined" :aria-disabled="!writable || undefined"
@@ -841,16 +958,18 @@ onBeforeUnmount(() => {
 
       <template #dashboard>
         <PageHeading class="world-dashboard-heading"><h1>控制面板</h1>
-          <OsSelect label="当前配置" :model-value="selectedProfile" :options="profileOptions"
-            :disabled="busy || !profiles.length || (running && !writable)" @update:model-value="selectProfile" />
+          <OsSelect v-if="profilesReady" label="当前配置" :model-value="selectedProfile" :options="profileOptions"
+            :disabled="busy || !profiles.length || !!profilesError || (running && !writable)" @update:model-value="selectProfile" />
           <small v-if="running && dashboard">测速向 gstatic 发送两次 HTTPS 小请求。首次包含建连，复用在同一条连接上测量。“历史”保留之前线路的结果。</small>
         </PageHeading>
         <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
-        <OsGlass v-if="!running || !dashboard" class="card world-empty-state">
-          <h2>{{ !status ? "代理内核状态待检测" : running ? "正在读取 World 内核状态" : "代理内核未启动" }}</h2>
-          <p v-if="status && !running">{{ status.enabled ? "请查看 World 日志。需要恢复普通上网时，可在 World 主页关闭总开关。" : "先在订阅页导入配置，再启用。" }}</p>
+        <OsGlass v-if="status && !running" class="card world-empty-state">
+          <h2>代理内核未启动</h2>
+          <p>{{ status.enabled ? "请查看 World 日志。需要恢复普通上网时，可在 World 主页关闭总开关。" : "先在订阅页导入配置，再启用。" }}</p>
         </OsGlass>
-        <div v-else ref="groupGrid" class="world-native-dashboard">
+        <p v-else-if="!dashboard && !feedback" class="world-feedback" role="status">正在读取策略组…</p>
+        <p v-else-if="dashboard && !dashboard.groups.length" class="world-feedback" role="status">当前配置没有策略组。</p>
+        <div v-else-if="dashboard" ref="groupGrid" class="world-native-dashboard">
           <div v-for="group in dashboard.groups" :key="group.name" class="world-group-slot">
             <WorldGroupCard :key="JSON.stringify([dashboard.profile, dashboard.revision])" :group="group" :probe-context="probeContext" :schedule-probe="scheduleProbe" :writable="canSelect" :probes-paused="!writable" :pending-selection="selecting.get(group.name)"
               :expanded="!collapsedGroups.has(group.name)" @update:expanded="setGroupExpanded(group.name, $event)"
@@ -864,15 +983,17 @@ onBeforeUnmount(() => {
       <template #rules>
         <PageHeading><h1>规则</h1></PageHeading>
         <p v-if="statusWarning || error || refreshError" class="world-feedback" role="status">{{ statusWarning || error || refreshError }}</p>
-        <OsGlass class="card world-rule-panel">
+        <OsGlass class="card world-rule-panel" :aria-busy="!dashboard?.rules && (!status || running) && !refreshError && !statusWarning || undefined">
           <div class="world-card-title"><div><h2>当前配置规则</h2>
-            <small>{{ dashboard?.rules?.length ?? 0 }} 条来自 World 原生内核</small></div>
+            <small v-if="dashboard?.rules">{{ dashboard.rules.length }} 条来自 World 原生内核</small>
+            <small v-else-if="status && !running">代理内核未启动</small>
+            <small v-else-if="!statusWarning && !refreshError" role="status">正在读取规则…</small></div>
             <input v-model="ruleFilter" class="world-rule-search" placeholder="搜索规则" aria-label="搜索规则"></div>
-          <div class="world-rule-table">
-            <div v-for="rule in filteredRules" :key="rule.type + rule.payload + rule.proxy" class="world-rule-row">
+          <div v-if="dashboard?.rules" class="world-rule-table">
+            <div v-for="(rule, index) in filteredRules" :key="index" class="world-rule-row">
               <span class="world-chip">{{ rule.type }}</span><code>{{ rule.payload }}</code><strong>{{ rule.proxy }}</strong>
             </div>
-            <p v-if="!filteredRules.length" class="world-empty">当前没有可显示的规则。</p>
+            <p v-if="!filteredRules.length" class="world-empty">{{ dashboard.rules.length ? "没有匹配的规则。" : "当前没有可显示的规则。" }}</p>
           </div>
           <div v-if="dashboard?.ruleProviders?.length" class="world-provider-section"><h3>规则集</h3>
             <div class="world-provider-list"><span v-for="item in dashboard?.ruleProviders" :key="item.name" class="world-chip"
@@ -885,9 +1006,9 @@ onBeforeUnmount(() => {
         <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
         <div class="world-layout world-layout--subscriptions">
           <OsGlass class="card world-subscription-list">
-            <div class="world-card-title"><div><h2>配置列表</h2><small>{{ otherProfiles.length + 1 }} 个配置</small></div>
-              <ActionButton glass :disabled="loading || busy" :action="refresh">刷新</ActionButton></div>
-            <div class="world-source-items">
+            <div class="world-card-title"><div><h2>配置列表</h2><small v-if="profilesReady">{{ otherProfiles.length + 1 }} 个配置</small></div>
+              <ActionButton glass :disabled="loading || busy" :action="refreshSubscriptions">刷新</ActionButton></div>
+            <div v-if="profilesReady" class="world-source-items">
               <ActionButton plain class="world-tile world-source-item" :aria-pressed="editedName === presetId"
                 :disabled="busy" :action="() => chooseEditor(presetId)">
                 <strong>Elysium.yaml</strong>
@@ -906,16 +1027,17 @@ onBeforeUnmount(() => {
             </div>
           </OsGlass>
 
-          <OsGlass class="card world-source-detail" :aria-busy="editorLoading">
-            <template v-if="editedName === presetId && !manualPreset">
-              <p v-if="editorLoading" class="world-editor-status" role="status">正在读取预设…</p>
-              <template v-else-if="editorError">
+          <OsGlass class="card world-source-detail" :aria-busy="(!profilesReady && !profilesError) || editorLoading">
+            <p v-if="!profilesReady" class="world-editor-status" role="status">{{ profilesError ? "请刷新配置列表。" : "正在读取配置列表…" }}</p>
+            <template v-else-if="editedName === presetId && !manualPreset">
+              <p v-if="editorLoading && !presetRevision && !presetDirty" class="world-editor-status" role="status">正在读取预设…</p>
+              <template v-if="editorError">
                 <p class="world-editor-status world-editor-error" role="alert">{{ editorError }}</p>
-                <ActionButton :action="() => loadEditor(true, true)" :disabled="busy">重新读取并放弃草稿</ActionButton>
+                <ActionButton :action="() => loadEditor('reset')" :disabled="busy || editorLoading">{{ presetDirty ? "重新读取并放弃草稿" : "重新读取" }}</ActionButton>
               </template>
-              <WorldPresetEditor v-else :draft="preset" :disabled="!editorWritable" :dirty="presetDirty"
+              <WorldPresetEditor v-if="presetDirty || presetRevision || !presetProfile" :draft="preset" :disabled="!editorWritable" :dirty="presetDirty"
                 :saved="!!presetRevision" :active="!!presetProfile?.active" :save="savePreset"
-                :activate="activateEditedProfile" :reset="() => loadEditor(true, true)" />
+                :activate="activateEditedProfile" :reset="() => loadEditor('reset')" />
             </template>
             <template v-else-if="editedProfile">
               <p v-if="editedName === presetId" class="world-editor-status">同名配置含有自定义内容，已保留原编辑方式。</p>
@@ -927,7 +1049,7 @@ onBeforeUnmount(() => {
                   {{ editedProfile.active ? "当前使用" : "启用配置" }}
                 </ActionButton>
               </div>
-              <p v-if="editorLoading" class="world-editor-status" role="status">正在读取配置…</p>
+              <p v-if="editorLoading && !editor" class="world-editor-status" role="status">正在读取配置…</p>
               <p v-if="editorError" class="world-editor-status world-editor-error" role="alert">{{ editorError }}</p>
               <template v-if="editor">
                 <p v-if="subscriptionUsage" class="world-editor-status">{{ subscriptionUsage }}</p>
@@ -961,8 +1083,8 @@ onBeforeUnmount(() => {
                 </ActionButton>
                 <ActionButton v-if="editor && editor.source.kind !== 'subscription'"
                   :action="refreshNodeLists" :disabled="!editorWritable">更新节点列表</ActionButton>
-                <ActionButton v-if="editorError || editor" :action="() => loadEditor(true)" :disabled="busy || editorLoading || !session?.csrfToken">重新读取</ActionButton>
-                <ActionButton v-if="editorDirty" :action="() => loadEditor(true, true)" :disabled="busy || editorLoading || !session?.csrfToken">还原草稿</ActionButton>
+                <ActionButton v-if="editorError || editor" :action="() => loadEditor('rebase')" :disabled="busy || editorLoading || !session?.csrfToken">重新读取</ActionButton>
+                <ActionButton v-if="editorDirty" :action="() => loadEditor('reset')" :disabled="busy || editorLoading || !session?.csrfToken">还原草稿</ActionButton>
               </div>
             </template>
             <template v-else>
@@ -979,8 +1101,8 @@ onBeforeUnmount(() => {
             </label>
             <input ref="filePicker" type="file" accept=".yaml,.yml,.json" hidden @change="fileChanged">
             <div class="world-editor-actions">
-              <ActionButton class="world-primary" :disabled="!writable || !subscriptionUrl.trim()" :action="importSubscription">添加节点订阅</ActionButton>
-              <ActionButton glass :disabled="!writable" :action="pickFile">选择 YAML 文件</ActionButton>
+              <ActionButton class="world-primary" :disabled="!writable || !profilesReady || !subscriptionUrl.trim()" :action="importSubscription">添加节点订阅</ActionButton>
+              <ActionButton glass :disabled="!writable || !profilesReady" :action="pickFile">选择 YAML 文件</ActionButton>
             </div>
           </OsGlass>
         </div>
@@ -1028,7 +1150,7 @@ onBeforeUnmount(() => {
             </section>
           </div>
           <p v-else-if="!logError && (logFilter.trim() || logKind === 'world' || !logs?.policyRejects?.length)" class="world-empty" role="status">{{ preview ? "日志由实际设备提供。"
-            : loadingLogs && !logs ? "正在读取日志…" : logFilter.trim() ? "没有匹配的日志。" : "暂无日志记录。" }}</p>
+            : !logs ? "正在读取日志…" : logFilter.trim() ? "没有匹配的日志。" : "暂无日志记录。" }}</p>
         </OsGlass>
       </template>
     </ApplicationFrame>

@@ -57,4 +57,4 @@ $env:CHROME_PATH = "C:/Program Files/Google/Chrome/Application/chrome.exe"
 node console/browser-test.mjs ../../Elysium-OS/Maintenance/console
 ```
 
-测试使用示例域名、文档保留地址和模拟 World 响应，不连接真实订阅、家庭路由器或 GitHub。正式打包时使用生成的模块、当前 `world-api` 和发布版 `world-core`，在受控发布环境完成签名与验收。
+浏览器测试覆盖桌面和窄屏的浅深色主题、连续刷新、慢请求、面板读取失败、旧版本响应、预设草稿和规则搜索。测试使用示例域名、文档保留地址和模拟 World 响应，不连接真实订阅、家庭路由器或 GitHub。正式打包时使用生成的模块、当前 `world-api` 和发布版 `world-core`，在受控发布环境完成签名与验收。

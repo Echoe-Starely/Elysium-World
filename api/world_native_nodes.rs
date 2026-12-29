@@ -414,7 +414,7 @@ pub fn world_measure_targets(
         return Err(refused("World delay authorization expired"));
     }
     let _permit = MeasurePermit::acquire(&MEASURING)?;
-    let summary = active_summary(&read_state()?);
+    let summary = active_summary(&read_state()?)?;
     let (proxies,providers) = node_catalog(&native_status()?);
     let catalog = Catalog::new(&proxies, &providers, &summary);
     Probe {

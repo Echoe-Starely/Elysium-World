@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { checkWorldRefresh } from "./refresh-checks.mjs";
 import { createRequire } from "node:module";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
@@ -343,6 +344,7 @@ try {
       await text("Elysium.yaml").click();
       await text("同名配置含有自定义内容，已保留原编辑方式。").waitFor();
       assert.equal(await page.locator(".world-yaml-editor").inputValue(),yaml.get("Elysium"));
+      await checkWorldRefresh(page, patched, check);
       assert.deepEqual(errors,[]);
       console.log(width,theme,"PASS");
     } catch (error) {

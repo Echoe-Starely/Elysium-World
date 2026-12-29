@@ -10,7 +10,7 @@ async function request<T>(
 ): Promise<T> {
   const headers = new Headers(init?.headers);
   headers.set("Accept", "application/json");
-  const timeout = AbortSignal.timeout(init?.method === "POST" ? 120_000 : 15_000);
+  const timeout = AbortSignal.timeout(init?.method === "POST" && !path.startsWith("config?") ? 120_000 : 15_000);
   const response = await fetch(`/api/v1/world/${path}`, {
     credentials: "same-origin",
     cache: "no-store",
@@ -38,28 +38,27 @@ function upload(token: string): HeadersInit {
 }
 
 export const worldGateway = {
-  async status() {
-    const state = await request("status", isWorldStatus);
+  async status(signal?: AbortSignal) {
+    const state = await request("status", isWorldStatus, { signal });
     // Do not render an inconsistent or failed snapshot as a confirmed shutdown.
     if (state.error || (!state.enabled && (state.active || state.profile || state.source))) {
       throw new Error("World 状态未确认");
     }
     return state;
   },
-  profiles: () => request("sources", isWorldProfiles),
-  source: (profile: string, token: string) => request(
+  profiles: (signal?: AbortSignal) => request("sources", isWorldProfiles, { signal }),
+  source: (profile: string, token: string, signal?: AbortSignal) => request(
     "config?" + new URLSearchParams({ source: profile }),
     isWorldConfigSource,
-    { method: "POST", headers: { "X-Elysium-CSRF": token } },
+    { method: "POST", headers: { "X-Elysium-CSRF": token }, signal },
   ),
-  dashboard: async () => {
-    const data = await request("dashboard", isWorldDashboard);
+  dashboard: async (signal?: AbortSignal) => {
+    const data = await request("dashboard", isWorldDashboard, { signal });
     return {
       ...data,
       ruleProviders: data.ruleProviders ?? [],
       proxyProviders: data.proxyProviders ?? [],
       nodes: data.nodes ?? [],
-      rules: data.rules ?? [],
       groups: data.groups.map(group => ({
         ...group,
         name: group.name,

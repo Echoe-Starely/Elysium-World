@@ -80,7 +80,8 @@
   border: 0; border-radius: 100px; background: var(--control-fill);
 }
 .world-switch[aria-checked=true] { justify-content: flex-end; background: var(--world-switch-fill); }
-.world-run-state[aria-busy=true] .world-switch:disabled { opacity: 1; cursor: progress; }
+.world-run-state[aria-busy=true] .world-switch:disabled,
+.world-modes[aria-busy=true] .world-choice:disabled { opacity: 1; cursor: progress; }
 .world-switch span { width: 28px; height: 28px; border-radius: 50%; background: #fff; box-shadow: 0 1px 4px #0002; }
 .world-outlet { display: flex; justify-content: space-between; align-items: flex-end; gap: 10px; margin-top: 29px; padding-top: 20px; border-top: 1px solid var(--os-divider); }
 .world-outlet .badge { min-width: 102px; min-height: 34px; }
@@ -238,7 +239,6 @@
 }
 .world-dashboard-heading .os-select__label { margin: 0; }
 .world-dashboard-heading .os-select__value > :first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.world-empty-state, .world-rule-panel { min-height: 260px; }
 .world-native-dashboard {
   --world-group-columns: 1;
   --world-group-gap: 12px;
@@ -313,7 +313,6 @@
   color: var(--world-accent);
   border-color: var(--world-selection-edge);
   background: color-mix(in srgb, var(--world-accent) 14%, var(--world-member-fill));
-  box-shadow: inset 2px 0 var(--world-accent);
 }
 .world-native-member:hover:has(.world-member-select:not(:disabled)),
 .world-native-member:has(:focus-visible) {
@@ -376,8 +375,11 @@
   .world-log-controls { align-items: stretch; flex-direction: column; }
   .world-log-controls > input { max-width: none; margin-inline-start: 0; }
   .world-node-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .world-rule-row { grid-template-columns: 1fr; }
-  .world-rule-search { max-width: none; margin-top: 12px; }
+  .world-rule-panel .world-card-title { flex-direction: column; align-items: stretch; }
+  .world-rule-search { width: 100%; max-width: none; }
+  .world-rule-row { grid-template-columns: minmax(0, 1fr); }
+  .world-rule-row .world-chip { justify-self: start; }
+  .world-rule-row code:empty { display: none; }
 }
 @media (max-width: 450px) {
   .world-view .world-appbar .brand { font-size: 15px; gap: 8px; }
