@@ -355,6 +355,7 @@ pub(crate) fn status(
         "dnsUpstreams": dns.map(crate::dns::Policy::upstream_status),
         "dnsVerification": crate::dns::verification::snapshot(),
         "udpDomainRecovery": &*crate::domain_recovery::UDP_COUNTS,
+        "udpRecheck": &*crate::dns::policy::udp_recheck::COUNTS,
         "udpPolicyRejections": udp_policy_rejections,
         "udpIngress": { "ipv4": udp_ingress(true), "ipv6": udp_ingress(false) },
         "preconnect": preconnect, "recentDials": crate::timing::recent_dials(),

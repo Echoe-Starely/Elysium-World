@@ -1,6 +1,6 @@
 //! Bounded history of transport faults. Route labels are opaque, process-local
 //! references to configured nodes. No destination, peer address or account data.
-use crate::{diagnostics::Source, profile::Route};
+use crate::{diagnostics::Source, profile::Route, relay::{self, Operation, Side}};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
@@ -80,6 +80,50 @@ impl Path {
     }
 }
 
+// Only closed labels and the elapsed relay time belong in diagnostics.
+// Never retain an io::Error, which may carry peer-controlled text.
+#[derive(Clone, Copy)]
+pub(crate) struct Reset {
+    side: Side,
+    operation: Operation,
+    relay_ms: Option<u64>,
+}
+
+impl Reset {
+    pub(crate) const CLIENT: Self = Self::setup(Side::Client, Operation::Unknown);
+    pub(crate) const UNKNOWN: Self = Self::setup(Side::Unknown, Operation::Unknown);
+
+    const fn setup(side: Side, operation: Operation) -> Self {
+        Self { side, operation, relay_ms: None }
+    }
+
+    pub(crate) fn dial(path: &Path, stage: &str) -> Self {
+        match (path.kind, stage) {
+            ("direct" | "desktop-direct", "direct") => Self::setup(Side::Upstream, Operation::Connect),
+            ("dns", _) => Self::setup(Side::Internal, Operation::Unknown),
+            // DNS resolution, negotiation and pooled streams can each fail
+            // during setup. The dial phase alone does not name a TCP peer.
+            _ => Self::UNKNOWN,
+        }
+    }
+
+    pub(crate) fn relay(path: &Path, failure: &relay::Failure) -> Self {
+        let side = match (failure.side, path.kind) {
+            (Side::Upstream, "dns") => Side::Internal,
+            (side, _) => side,
+        };
+        Self { side, operation: failure.operation, relay_ms: Some(failure.elapsed_ms) }
+    }
+
+    pub(crate) fn annotate(self, row: &mut Value) {
+        row["resetSide"] = json!(self.side);
+        row["resetOperation"] = json!(self.operation);
+        if let Some(ms) = self.relay_ms {
+            row["relayMs"] = ms.into();
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Event {
     id: u64,
@@ -90,6 +134,7 @@ struct Event {
     reason: &'static str,
     path: Path,
     connection: Option<u64>,
+    reset: Option<Reset>,
 }
 
 #[derive(Default)]
@@ -106,6 +151,7 @@ fn record(
     reason: &'static str,
     path: &Path,
     connection: Option<u64>,
+    reset: Option<Reset>,
 ) {
     let mut history = EVENTS.lock().expect("path events lock poisoned");
     history.next += 1;
@@ -122,6 +168,7 @@ fn record(
         reason,
         path: *path,
         connection,
+        reset,
     });
 }
 
@@ -131,6 +178,7 @@ pub(crate) fn tcp(
     error: io::ErrorKind,
     path: &Path,
     connection: Option<u64>,
+    reset: Reset,
 ) {
     if error == io::ErrorKind::ConnectionReset {
         record(
@@ -140,6 +188,7 @@ pub(crate) fn tcp(
             "connection-reset",
             path,
             connection,
+            Some(reset),
         );
     }
 }
@@ -164,6 +213,7 @@ pub(crate) fn udp(phase: &'static str, error: &io::Error, path: &Path, connectio
         reason,
         path,
         connection,
+        None,
     );
 }
 
@@ -179,6 +229,7 @@ pub(crate) fn recent() -> Value {
         let mut row = json!({"id":e.id.to_string(), "ageMs":now.saturating_duration_since(e.at).as_millis() as u64,
             "kind":e.kind, "ingress":ingress, "phase":e.phase, "reason":e.reason, "path":e.path});
         if let Some(id) = e.connection { row["connectionId"] = id.to_string().into(); }
+        if let Some(reset) = e.reset { reset.annotate(&mut row); }
         row
     }).collect();
     Value::Array(rows)
@@ -187,6 +238,58 @@ pub(crate) fn recent() -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_tcp_resets_expose_side_operation_and_optional_relay_duration() {
+        let direct = Path::from_route(Some(&Route::Direct));
+        let id = u64::MAX - 148;
+        let rows = || recent().as_array().unwrap().iter()
+            .filter(|v| v["connectionId"] == id.to_string()).cloned().collect::<Vec<_>>();
+        let failure = relay::Failure {
+            error: io::Error::new(io::ErrorKind::ConnectionReset, "private.example:443"),
+            side: Side::Client,
+            operation: Operation::Write,
+            elapsed_ms: 1234,
+        };
+        let detail = Reset::relay(&direct, &failure);
+        for kind in [io::ErrorKind::BrokenPipe, io::ErrorKind::UnexpectedEof, io::ErrorKind::TimedOut] {
+            tcp(Source::TransparentTcp, "relay", kind, &direct, Some(id), detail);
+        }
+        assert!(rows().is_empty());
+        tcp(Source::TransparentTcp, "relay", failure.error.kind(), &direct, Some(id), detail);
+        let entries = rows();
+        assert_eq!(entries.len(), 1);
+        let row = &entries[0];
+        assert_eq!(row["phase"], "relay");
+        assert_eq!(row["kind"], "tcp-reset");
+        assert_eq!(row["reason"], "connection-reset");
+        assert_eq!(row["path"]["kind"], "direct");
+        assert_eq!(row["resetSide"], "client");
+        assert_eq!(row["resetOperation"], "write");
+        assert_eq!(row["relayMs"], 1234);
+        assert!(!row.to_string().contains("private.example"));
+    }
+
+    #[test]
+    fn classify_only_known_dial_and_relay_endpoints() {
+        let direct = Path::from_route(Some(&Route::Direct));
+        let dns = Path::from_route(Some(&Route::Dns));
+        let show = |detail: Reset| {
+            let mut row = json!({});
+            detail.annotate(&mut row);
+            row
+        };
+        assert_eq!(show(Reset::dial(&direct, "direct")),
+            json!({"resetSide":"upstream","resetOperation":"connect"}));
+        assert_eq!(show(Reset::dial(&direct, "direct-dns")),
+            json!({"resetSide":"unknown","resetOperation":"unknown"}));
+        let mut failure = relay::Failure { error: io::ErrorKind::ConnectionReset.into(),
+            side: Side::Upstream, operation: Operation::Read, elapsed_ms: 0 };
+        assert_eq!(show(Reset::relay(&dns, &failure)),
+            json!({"resetSide":"internal","resetOperation":"read","relayMs":0}));
+        failure.side = Side::Client;
+        assert_eq!(show(Reset::relay(&dns, &failure))["resetSide"], "client");
+    }
 
     #[test]
     fn node_ids_hide_input_and_bind_the_profile_revision() {

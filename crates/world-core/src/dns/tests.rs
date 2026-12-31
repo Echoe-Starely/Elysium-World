@@ -10,6 +10,9 @@ mod map_recovery_tests;
 #[path = "failover_tests.rs"]
 mod failover_tests;
 
+#[path = "udp_recheck_tests.rs"]
+mod udp_recheck_tests;
+
 struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {

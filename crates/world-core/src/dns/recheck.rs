@@ -120,13 +120,19 @@ where
 
 fn proof(query: &Message, wire: &[u8], expected: IpAddr) -> io::Result<Option<Duration>> {
     let reply = validate(query, wire)?;
+    address_proof(&reply, expected)
+}
+
+/// The caller has already checked the transaction and question against its
+/// wire query. Require the same strict RRset for both TCP and UDP rechecks.
+pub(super) fn address_proof(reply: &Message, expected: IpAddr) -> io::Result<Option<Duration>> {
     if reply.truncated() {
         return Err(invalid("truncated recheck response"));
     }
     if reply.response_code() == ResponseCode::NXDomain {
         return Ok(None);
     }
-    let q = query
+    let q = reply
         .query()
         .ok_or_else(|| invalid("missing recheck question"))?;
     let mut owner = q.name();

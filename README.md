@@ -36,7 +36,7 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 | 自定义配置 | 可以导入自己的 YAML，保留原有配置并在配置列表里切换。 |
 | 运行诊断 | 在路由器上处理 DNS、TCP 和 UDP 流量，通过控制面板、访问查询和日志查看线路选择。 |
 
-World 1.1.19 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
+World 1.1.20 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
 
 ## 第一次配置
 
@@ -72,13 +72,17 @@ World 1.1.19 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC�
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.19 需要 Elysium OS r1294 或更高版本。** 本版更新转发核心，保留 1.1.18 的「访问查询」和管理服务。安装时会重新加载应用，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
+**World 1.1.20 需要 Elysium OS r1294 或更高版本。** 本版更新转发核心，保留 1.1.19 的「访问查询」和管理服务。安装时会重新加载应用，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
 
-当客户端与 World 解析到不同的公网地址时，World 可通过同一代理向 Google 加密 DNS 复核原始 IP。默认只针对 `i.pximg.net` 的透明 TCP 443 连接，导入配置同样适用。直连和 UDP 不参与复核。如需关闭，可在现有 `dns` 配置中设置 `tcp-google-doh-domains: []`。详见[适用条件和复核计数](Documentation/DNS_HEALTH.md#透明-https-的地址复核)。
+透明 UDP/443 连接恢复域名时，如果 DNS 返回的公网地址与客户端选择的地址不同，World 会在现有时间预算内按配置重新核对。只有有效应答包含原始 IP，且地址归属和分流规则都允许，才会继续转发。详见[UDP 地址复核](Documentation/DNS_HEALTH.md#透明-udp-的地址复核)。
+
+TCP 连接重置时，诊断事件会尽可能标明报错的一侧和操作。转发阶段还会记录已转发的时长。详见[TCP 重置诊断](Documentation/UDP_REJECTIONS.md#同时出现-tcp-重置时怎么查)。
+
+当客户端与 World 解析到不同的公网地址时，World 可通过同一代理向 Google 加密 DNS 复核原始 IP。默认只针对 `i.pximg.net` 的透明 TCP 443 连接，导入配置同样适用。直连和 UDP 不使用这项 Google DNS 复核。如需关闭，可在现有 `dns` 配置中设置 `tcp-google-doh-domains: []`。详见[适用条件和复核计数](Documentation/DNS_HEALTH.md#透明-https-的地址复核)。
 
 「订阅」右侧的「访问查询」默认关闭。点击「开始查看」后，页面每 2 秒读取经过 World 的活动连接，按域名区分代理与直连。短连接和只有 IP 的目标可能看不到。查询涵盖各设备，请留意旁人和屏幕共享。最近 200 组记录仅保存在页面内存中，停止、离开页面、切到后台或满 5 分钟会自动清空。原来的规则列表和搜索在「控制面板 → 规则」。
 
-World 通过实际连接判断代理节点的 HTTP/3 回程是否可用。连续超时后，World 会短暂提示支持回落的应用尽快改用 TCP。直连 UDP 保持原样。冷却 30 秒后，新连接会重新尝试 HTTP/3。检测条件和计数见[代理节点的 HTTP/3 回落](Documentation/UDP_INGRESS.md#代理节点的-http3-回落)。
+World 通过实际连接判断代理节点的 HTTP/3 回程是否可用。连续超时后，World 会短暂提示支持回落的应用尽快改用 TCP。直连 UDP 不受这项回落策略影响。冷却 30 秒后，新连接会重新尝试 HTTP/3。检测条件和计数见[代理节点的 HTTP/3 回落](Documentation/UDP_INGRESS.md#代理节点的-http3-回落)。
 
 排查 DNS 问题时，可结合 [DNS 上游健康状态](Documentation/DNS_HEALTH.md)与[拒绝来源诊断](Documentation/UDP_REJECTIONS.md)查看具体原因。
 

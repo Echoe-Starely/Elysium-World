@@ -60,6 +60,56 @@ impl Default for ReadSizes {
     }
 }
 
+// Label the stream operation that returned the error, not the sender of
+// a packet. A transport may itself be a TLS wrapper or a multiplexed stream.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Side {
+    Client,
+    Upstream,
+    Internal,
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub(crate) enum Operation {
+    Read,
+    Write,
+    Flush,
+    Shutdown,
+    Connect,
+    Unknown,
+}
+
+#[derive(Debug)]
+pub(crate) struct Failure {
+    pub error: io::Error,
+    pub side: Side,
+    pub operation: Operation,
+    pub elapsed_ms: u64,
+}
+
+impl Failure {
+    fn at(
+        (operation, error): (Operation, io::Error),
+        reader: Side,
+        writer: Side,
+        start: Instant,
+    ) -> Self {
+        Self {
+            error,
+            side: match operation {
+                Operation::Read => reader,
+                Operation::Write | Operation::Flush | Operation::Shutdown => writer,
+                Operation::Connect | Operation::Unknown => Side::Unknown,
+            },
+            operation,
+            elapsed_ms: start.elapsed().as_millis() as u64,
+        }
+    }
+}
+
 #[derive(Default)]
 struct Direction {
     pending: Option<Buffer>,
@@ -79,7 +129,7 @@ impl Direction {
         last: &mut Instant,
         limit: usize,
         batch: usize,
-    ) -> Poll<io::Result<()>> {
+    ) -> Poll<Result<(), (Operation, io::Error)>> {
         if self.closed {
             return Poll::Ready(Ok(()));
         }
@@ -87,10 +137,10 @@ impl Direction {
         for _ in 0..batch {
             if self.eof {
                 if self.dirty {
-                    ready!(writer.as_mut().poll_flush(cx))?;
+                    ready!(writer.as_mut().poll_flush(cx)).map_err(|e| (Operation::Flush, e))?;
                     self.dirty = false;
                 }
-                ready!(writer.as_mut().poll_shutdown(cx))?;
+                ready!(writer.as_mut().poll_shutdown(cx)).map_err(|e| (Operation::Shutdown, e))?;
                 self.closed = true;
                 return Poll::Ready(Ok(()));
             }
@@ -108,11 +158,16 @@ impl Direction {
             });
             if self.start == self.end {
                 let mut input = ReadBuf::new(&mut buf[..limit]);
-                match reader.as_mut().poll_read(cx, &mut input)? {
+                match reader
+                    .as_mut()
+                    .poll_read(cx, &mut input)
+                    .map_err(|e| (Operation::Read, e))?
+                {
                     Poll::Pending => {
                         give_back(buf);
                         if self.dirty {
-                            ready!(writer.as_mut().poll_flush(cx))?;
+                            ready!(writer.as_mut().poll_flush(cx))
+                                .map_err(|e| (Operation::Flush, e))?;
                             self.dirty = false;
                         }
                         return Poll::Pending;
@@ -130,12 +185,18 @@ impl Direction {
                 }
             }
             while self.start < self.end {
-                match writer.as_mut().poll_write(cx, &buf[self.start..self.end])? {
+                match writer
+                    .as_mut()
+                    .poll_write(cx, &buf[self.start..self.end])
+                    .map_err(|e| (Operation::Write, e))?
+                {
                     Poll::Pending => {
                         self.pending = Some(buf);
                         return Poll::Pending;
                     }
-                    Poll::Ready(0) => return Poll::Ready(Err(ErrorKind::WriteZero.into())),
+                    Poll::Ready(0) => {
+                        return Poll::Ready(Err((Operation::Write, ErrorKind::WriteZero.into())));
+                    }
                     Poll::Ready(n) => {
                         self.start += n;
                         self.dirty = true;
@@ -155,7 +216,7 @@ pub(crate) async fn run<A, B>(
     upstream: &mut B,
     idle: Duration,
     sizes: ReadSizes,
-) -> io::Result<()>
+) -> Result<(), Failure>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
@@ -169,34 +230,39 @@ pub(crate) async fn run_with_activity<A, B>(
     idle: Duration,
     sizes: ReadSizes,
     activity: impl Fn() -> Option<Instant>,
-) -> io::Result<()>
+) -> Result<(), Failure>
 where
     A: AsyncRead + AsyncWrite + Unpin,
     B: AsyncRead + AsyncWrite + Unpin,
 {
     let upload = sizes.upload.clamp(1, BULK);
     let download = sizes.download.clamp(1, BULK);
-    let mut last = Instant::now();
+    let start = Instant::now();
+    let mut last = start;
     let timer = sleep_until(last + idle);
     tokio::pin!(timer);
     let (mut up, mut down) = (Direction::default(), Direction::default());
     poll_fn(|cx| {
-        let sent = up.poll(
-            cx,
-            Pin::new(&mut *client),
-            Pin::new(&mut *upstream),
-            &mut last,
-            upload,
-            sizes.upload_batch,
-        )?;
-        let received = down.poll(
-            cx,
-            Pin::new(&mut *upstream),
-            Pin::new(&mut *client),
-            &mut last,
-            download,
-            DEFAULT_BATCH,
-        )?;
+        let sent = up
+            .poll(
+                cx,
+                Pin::new(&mut *client),
+                Pin::new(&mut *upstream),
+                &mut last,
+                upload,
+                sizes.upload_batch,
+            )
+            .map_err(|e| Failure::at(e, Side::Client, Side::Upstream, start))?;
+        let received = down
+            .poll(
+                cx,
+                Pin::new(&mut *upstream),
+                Pin::new(&mut *client),
+                &mut last,
+                download,
+                DEFAULT_BATCH,
+            )
+            .map_err(|e| Failure::at(e, Side::Upstream, Side::Client, start))?;
         if sent.is_ready() && received.is_ready() {
             return Poll::Ready(Ok(()));
         }
@@ -207,7 +273,12 @@ where
                 last = last.max(at);
             }
             if Instant::now() >= last + idle {
-                return Poll::Ready(Err(io::Error::new(ErrorKind::TimedOut, "stream idle")));
+                return Poll::Ready(Err(Failure {
+                    error: io::Error::new(ErrorKind::TimedOut, "stream idle"),
+                    side: Side::Internal,
+                    operation: Operation::Unknown,
+                    elapsed_ms: start.elapsed().as_millis() as u64,
+                }));
             }
             timer.as_mut().reset(last + idle);
         }
@@ -215,6 +286,9 @@ where
     })
     .await
 }
+
+#[cfg(test)]
+mod reset_tests;
 
 #[cfg(test)]
 mod tests {
@@ -365,7 +439,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!relay.is_finished());
         assert_eq!(
-            relay.await.unwrap().unwrap_err().kind(),
+            relay.await.unwrap().unwrap_err().error.kind(),
             ErrorKind::TimedOut
         );
     }
@@ -409,7 +483,7 @@ mod tests {
         observed.set(Some(Instant::now()));
         advance(Duration::from_secs(5)).await;
         assert!(futures_util::poll!(&mut relay).is_pending());
-        assert_eq!(relay.await.unwrap_err().kind(), ErrorKind::TimedOut);
+        assert_eq!(relay.await.unwrap_err().error.kind(), ErrorKind::TimedOut);
         assert_eq!(start.elapsed(), Duration::from_secs(16));
     }
 
@@ -424,6 +498,9 @@ mod tests {
             ReadSizes::default(),
         )
         .await;
-        assert_eq!(result.unwrap_err().kind(), ErrorKind::TimedOut);
+        let failure = result.unwrap_err();
+        assert_eq!(failure.error.kind(), ErrorKind::TimedOut);
+        assert_eq!(failure.side, Side::Internal);
+        assert_eq!(failure.operation, Operation::Unknown);
     }
 }

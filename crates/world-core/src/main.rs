@@ -77,6 +77,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::time::timeout;
 
 use config::{Boot, LandingProtocol};
+use path_events::Reset;
 use profile::Route;
 use runtime::Runtime;
 use socks::Target;
@@ -363,10 +364,10 @@ struct TcpObservation<'a> {
 }
 
 impl TcpObservation<'_> {
-    fn failure(&self, kind: ErrorKind, phase: &'static str) {
-        path_events::tcp(self.source, phase, kind, &self.path, Some(self.tracked.id()));
+    fn failure(&self, kind: ErrorKind, phase: &'static str, reset: Reset) {
+        path_events::tcp(self.source, phase, kind, &self.path, Some(self.tracked.id()), reset);
         if let Some(record) = &self.record {
-            record.observe_error(kind, phase);
+            record.observe_error(kind, phase, reset);
         }
     }
 }
@@ -389,7 +390,10 @@ async fn serve_client(
         TcpRelay::AnyTls => anytls::relay_tcp(client, &mut upstream, idle).await,
         TcpRelay::Standard(sizes) => relay::run(&mut client, &mut upstream, idle, sizes).await,
     }
-    .inspect_err(|error| observation.failure(error.kind(), "relay"))
+    .map_err(|failure| {
+        observation.failure(failure.error.kind(), "relay", Reset::relay(&observation.path, &failure));
+        failure.error
+    })
 }
 
 async fn prepare_client<'a>(
@@ -411,7 +415,11 @@ async fn prepare_client<'a>(
     }
     .inspect_err(|e| {
         source_kind.failure("ingress", e.kind());
-        path_events::tcp(source_kind, "ingress", e.kind(), &path_events::Path::from_route(None), None);
+        let reset = match ingress {
+            Ingress::Socks => Reset::CLIENT,
+            Ingress::Transparent => Reset::UNKNOWN,
+        };
+        path_events::tcp(source_kind, "ingress", e.kind(), &path_events::Path::from_route(None), None, reset);
     })?;
     let deadline = tokio::time::Instant::now() + runtime.budget;
     let target = match domain_recovery::restore(&client, ingress, fake_ip, target, deadline).await {
@@ -621,7 +629,7 @@ async fn prepare_client<'a>(
     let upstream = match opened {
         Ok(stream) => stream,
         Err(failure) => {
-            observation.failure(failure.kind, "dial");
+            observation.failure(failure.kind, "dial", Reset::dial(&observation.path, failure.stage));
             source_kind.failure(failure.stage, failure.kind);
             if let Some((observed, chain)) = health
                 && let Some(snap) = observed.upgrade()
@@ -642,7 +650,7 @@ async fn prepare_client<'a>(
     };
     if let Ingress::Socks = ingress {
         socks::reply(&mut client, 0).await.inspect_err(|error| {
-            observation.failure(error.kind(), "client-reply");
+            observation.failure(error.kind(), "client-reply", Reset::CLIENT);
         })?;
     }
     Ok(Some((client, upstream, observation)))

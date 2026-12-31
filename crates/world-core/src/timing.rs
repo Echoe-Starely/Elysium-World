@@ -1,4 +1,4 @@
-use crate::{config::Front, profile::Route};
+use crate::{config::Front, path_events::Reset, profile::Route};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{cell::RefCell, future::Future, sync::OnceLock};
 use tokio::time::Instant;
@@ -192,11 +192,11 @@ pub(crate) fn backup_won() {
 pub(crate) struct DialRecord {
     at: Instant,
     dial: std::sync::Arc<RecentDial>,
-    reset: Option<(Instant, &'static str)>,
+    reset: Option<(Instant, &'static str, Reset)>,
 }
 
 impl DialRecord {
-    pub(crate) fn observe_error(&self, kind: std::io::ErrorKind, phase: &'static str) {
+    pub(crate) fn observe_error(&self, kind: std::io::ErrorKind, phase: &'static str, reset: Reset) {
         if kind != std::io::ErrorKind::ConnectionReset {
             return;
         }
@@ -205,7 +205,7 @@ impl DialRecord {
         // original dial when its reset is observed, keeping the same connection ID.
         recent.retain(|row| !std::sync::Arc::ptr_eq(&row.dial, &self.dial));
         let mut updated = self.clone();
-        updated.reset = Some((Instant::now(), phase));
+        updated.reset = Some((Instant::now(), phase, reset));
         push_recent(&mut recent, updated);
     }
 }
@@ -232,9 +232,10 @@ pub(crate) fn recent_dials() -> serde_json::Value {
                 let age = |at| now.saturating_duration_since(at).as_millis() as u64;
                 let mut row = serde_json::json!(record.dial.as_ref());
                 row["ageMs"] = age(record.at).into();
-                if let Some((at, phase)) = record.reset {
+                if let Some((at, phase, reset)) = record.reset {
                     row["resetPhase"] = phase.into();
                     row["resetAgeMs"] = age(at).into();
+                    reset.annotate(&mut row);
                 }
                 row
             })
@@ -376,18 +377,28 @@ mod tests {
         let read = || recent_dials().as_array().unwrap().iter()
             .filter(|row| row["connectionId"] == id.to_string()).cloned().collect::<Vec<_>>();
         for kind in [ErrorKind::UnexpectedEof, ErrorKind::BrokenPipe, ErrorKind::TimedOut] {
-            dial.observe_error(kind, "relay");
+            dial.observe_error(kind, "relay", Reset::UNKNOWN);
         }
         assert!(read()[0].get("resetPhase").is_none());
         // Simulate the bounded history having dropped this specific row, without
         // disturbing measurements collected by tests running on other threads.
         RECENT.lock().unwrap().retain(|row| !Arc::ptr_eq(&row.dial, &dial.dial));
         advance(Duration::from_secs(5)).await;
-        dial.observe_error(ErrorKind::ConnectionReset, "relay");
+        let failure = crate::relay::Failure {
+            error: ErrorKind::ConnectionReset.into(),
+            side: crate::relay::Side::Client,
+            operation: crate::relay::Operation::Read,
+            elapsed_ms: 5000,
+        };
+        let reset = Reset::relay(&crate::path_events::Path::from_route(Some(&route)), &failure);
+        dial.observe_error(failure.error.kind(), "relay", reset);
         let records = read();
         assert_eq!(records.len(), 1);
         let row = &records[0];
         assert_eq!(row["resetPhase"], "relay");
+        assert_eq!(row["resetSide"], "client");
+        assert_eq!(row["resetOperation"], "read");
+        assert_eq!(row["relayMs"], 5000);
         assert_eq!(row["resetAgeMs"], 0);
         assert_eq!(row["ageMs"], 5000);
         assert_eq!(row["totalUs"], 50000);

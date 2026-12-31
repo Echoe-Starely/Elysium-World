@@ -18,9 +18,37 @@ enum Reply {
 
 #[cfg(any(target_os = "linux", test))]
 impl Reply {
+    fn trim_reset_details(&mut self) -> bool {
+        let Self::Result(value) = self else { return false };
+        let Some(fields) = value.get_mut("diagnostics") else { return false };
+        let mut changed = false;
+        // Preserve every history row, its position and the original reset metadata.
+        for history in ["recentPathEvents", "recentDials"] {
+            let Some(rows) = fields.get_mut(history).and_then(|v| v.as_array_mut()) else { continue };
+            for row in rows.iter_mut().filter_map(|v| v.as_object_mut()) {
+                for key in ["resetSide", "resetOperation", "relayMs"] {
+                    changed |= row.remove(key).is_some();
+                }
+            }
+        }
+        changed
+    }
+
     fn into_frame(mut self) -> io::Result<Vec<u8>> {
         let mut frame = serde_json::to_vec(&self)?;
         // Drop optional status fields newest first to keep previously readable replies.
+        if frame.len() >= MANAGEMENT_FRAME_LIMIT
+            && let Self::Result(value) = &mut self
+            && let Some(fields) = value.get_mut("diagnostics").and_then(|v| v.as_object_mut())
+            && fields.remove("udpRecheck").is_some()
+        {
+            frame.clear();
+            serde_json::to_writer(&mut frame, &self)?;
+        }
+        if frame.len() >= MANAGEMENT_FRAME_LIMIT && self.trim_reset_details() {
+            frame.clear();
+            serde_json::to_writer(&mut frame, &self)?;
+        }
         for name in [
             "proxyQuic", "dnsUpstreams", "dnsVerification",
             "udpPolicyRejections", "udpDomainRecovery", "udpIngress", "domainRecovery",
@@ -70,6 +98,42 @@ mod frame_tests {
 
     fn status(rows: &Value, padding: usize) -> Value {
         json!({"nodes": "x".repeat(padding), "diagnostics": {"recentDials": [], "recentDirectDials": rows}})
+    }
+
+    #[test]
+    fn drop_udp_recheck_then_reset_details_without_displacing_older_status_fields() {
+        let mut legacy = status(&json!(["new", "old"]), 0);
+        legacy["diagnostics"]["proxyQuic"] = json!({"fallback": 1});
+        legacy["diagnostics"]["recentPathEvents"] = json!([
+            {"id":"3","kind":"tcp-reset","phase":"relay","ageMs":1},
+            {"id":"2","kind":"udp-error","reason":"timeout"},
+            {"id":"1","kind":"tcp-reset","phase":"dial","ageMs":9}
+        ]);
+        legacy["diagnostics"]["recentDials"] = json!([
+            {"connectionId":"7","resetPhase":"relay","resetAgeMs":1},
+            {"connectionId":"6","result":"ok"}
+        ]);
+        let mut details = legacy.clone();
+        for history in ["recentPathEvents", "recentDials"] {
+            let row = &mut details["diagnostics"][history][0];
+            row["resetSide"] = json!("client");
+            row["resetOperation"] = json!("read");
+            row["relayMs"] = json!(42);
+        }
+        let dial = &mut details["diagnostics"]["recentPathEvents"][2];
+        dial["resetSide"] = json!("upstream");
+        dial["resetOperation"] = json!("connect");
+        let mut current = details.clone();
+        current["diagnostics"]["udpRecheck"] = json!({"matched": 4});
+        for mut expected in [current.clone(), details, legacy] {
+            let size = Reply::Result(expected.clone()).into_frame().unwrap().len();
+            expected["nodes"] = "x".repeat(MANAGEMENT_FRAME_LIMIT - size).into();
+            current["nodes"] = expected["nodes"].clone();
+            let frame = Reply::Result(current.clone()).into_frame().unwrap();
+            assert_eq!(frame.len(), MANAGEMENT_FRAME_LIMIT);
+            assert_eq!(frame.last(), Some(&b'\n'));
+            assert_eq!(serde_json::from_slice::<Value>(&frame).unwrap()["result"], expected);
+        }
     }
 
     #[test]

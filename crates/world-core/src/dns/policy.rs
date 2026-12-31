@@ -24,7 +24,9 @@ use std::{
 use tokio::time::Instant as TokioInstant;
 
 tokio::task_local! { static DIAL_DEADLINE: TokioInstant; }
-tokio::task_local! { static PRIMARY_PREFERENCE: (TokioInstant, IpAddr); }
+#[path = "udp_recheck.rs"]
+pub(crate) mod udp_recheck;
+tokio::task_local! { static PRIMARY_PREFERENCE: udp_recheck::Trace; }
 
 pub(crate) fn with_dial_budget<F: Future>(
     remaining: Duration,
@@ -159,6 +161,7 @@ pub(crate) struct Policy {
     route_queries: tokio::sync::Semaphore,
     tcp_google_doh_domains: Vec<String>,
     pub(crate) tcp_proof: crate::domain_recovery::ProofCache,
+    udp_proofs: udp_recheck::Proofs,
 }
 struct RealEntry {
     names: Vec<(String, Instant)>,
@@ -411,6 +414,7 @@ impl Policy {
             route_queries: tokio::sync::Semaphore::new(64),
             tcp_google_doh_domains,
             tcp_proof: Default::default(),
+            udp_proofs: Default::default(),
         })))
     }
     pub(crate) fn tcp_recheck_domain(&self, name: &str) -> Option<usize> {
@@ -594,7 +598,7 @@ impl Policy {
         let remaining = QUERY_DEADLINE
             .try_with(|d| d.saturating_duration_since(now))
             .ok();
-        let preference = PRIMARY_PREFERENCE.try_with(|v| *v).ok();
+        let preference = PRIMARY_PREFERENCE.try_with(|v| v.preference).ok();
         let (notify, cutoff) = if !self.lazy_fallback && preference.is_some() {
             let (tx, rx) = tokio::sync::watch::channel(None);
             (Some(tx), Some(rx))
@@ -658,6 +662,12 @@ impl Policy {
                         && self.country.as_ref().is_none_or(|r| r.matches_ip(ip))
                 })
             {
+                // A matching primary still returns immediately. For a UDP
+                // address miss, retain an already completed fallback privately.
+                // Never substitute it for the ordinary DNS answer.
+                if p == Purpose::Client && preference.is_some() {
+                    udp_recheck::primary(self, kind, response, ready);
+                }
                 return primary;
             }
         }
@@ -733,12 +743,16 @@ impl Policy {
             return Ok(q);
         }
         let key = (p, name.to_owned(), kind);
-        if let Some(m) = self
+        let cached = self
             .cache
             .lock()
             .expect("DNS cache poisoned")
-            .get(&key, Instant::now())
-        {
+            .get(&key, Instant::now());
+        // Never hold the shared cache lock across UDP peer validation.
+        if let Some(m) = cached {
+            if p == Purpose::Client {
+                udp_recheck::cache_hit(kind, &m);
+            }
             return Ok(m);
         }
         let m = self.lookup_remote(p, name, &q).await?;
@@ -775,8 +789,27 @@ impl Policy {
         let query_end = end - Duration::from_millis(50).min(left / 10);
         PRIMARY_PREFERENCE
             .scope(
-                (end - left / 2, expected),
-                self.checked_addresses(Purpose::Client, name, true, self.ipv6, Some(query_end)),
+                udp_recheck::Trace::new(end - left / 2, expected),
+                async {
+                    let mut ips = self
+                        .checked_addresses(Purpose::Client, name, true, self.ipv6, Some(query_end))
+                        .await?;
+                    if !ips.contains(&expected)
+                        && self
+                            .confirm_udp(
+                                &name.trim_end_matches('.').to_ascii_lowercase(),
+                                expected,
+                                &ips,
+                                query_end,
+                            )
+                            .await
+                    {
+                        // Used only for the caller's exact-IP membership test.
+                        // The primary RRset, cache and reverse map stay untouched.
+                        ips.push(expected);
+                    }
+                    Ok(ips)
+                },
             )
             .await
     }
@@ -799,7 +832,8 @@ impl Policy {
         let tail = |reply: &io::Result<Message>| {
             let normal = TokioInstant::now() + Duration::from_millis(800);
             PRIMARY_PREFERENCE
-                .try_with(|&(priority, ip)| {
+                .try_with(|trace| {
+                    let (priority, ip) = trace.preference;
                     // Keep the old tail bound only after proving the original IP.
                     // A fast answer for the wrong address family must not shorten it.
                     if reply.as_ref().is_ok_and(|m| addresses(m).contains(&ip)) {

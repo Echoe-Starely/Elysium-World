@@ -233,7 +233,7 @@ pub(crate) async fn run(
     mut client: TcpStream,
     upstream: &mut BoxStream,
     idle: Duration,
-) -> io::Result<()> {
+) -> Result<(), relay::Failure> {
     // Only the native, outermost stream is eligible. A TLS wrapper or a
     // chain must still process every byte through its AsyncRead interface.
     let stream = (&mut **upstream as &mut dyn std::any::Any).downcast_mut::<Stream>();
