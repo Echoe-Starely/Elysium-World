@@ -112,7 +112,7 @@ pub(super) fn question(name: &str, kind: RecordType) -> io::Result<Message> {
         .add_query(Query::query(name, kind));
     Ok(m)
 }
-fn validate(query: &Message, wire: &[u8]) -> io::Result<Message> {
+pub(super) fn validate(query: &Message, wire: &[u8]) -> io::Result<Message> {
     let m = Message::from_vec(wire).map_err(|_| invalid("invalid DNS response"))?;
     if m.message_type() != MessageType::Response
         || m.op_code() != OpCode::Query

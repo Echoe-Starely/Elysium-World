@@ -36,7 +36,7 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 | 自定义配置 | 可以导入自己的 YAML，保留原有配置并在配置列表里切换。 |
 | 运行诊断 | 在路由器上处理 DNS、TCP 和 UDP 流量，通过控制面板、访问查询和日志查看线路选择。 |
 
-World 1.1.18 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
+World 1.1.19 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
 
 ## 第一次配置
 
@@ -72,7 +72,9 @@ World 1.1.18 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC�
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.18 需要 Elysium OS r1294 或更高版本。** 本版更新管理界面，沿用 1.1.17 的转发核心和管理服务。安装时会重新加载应用，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
+**World 1.1.19 需要 Elysium OS r1294 或更高版本。** 本版更新转发核心，保留 1.1.18 的「访问查询」和管理服务。安装时会重新加载应用，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
+
+当客户端与 World 解析到不同的公网地址时，World 可通过同一代理向 Google 加密 DNS 复核原始 IP。默认只针对 `i.pximg.net` 的透明 TCP 443 连接，导入配置同样适用。直连和 UDP 不参与复核。如需关闭，可在现有 `dns` 配置中设置 `tcp-google-doh-domains: []`。详见[适用条件和复核计数](Documentation/DNS_HEALTH.md#透明-https-的地址复核)。
 
 「订阅」右侧的「访问查询」默认关闭。点击「开始查看」后，页面每 2 秒读取经过 World 的活动连接，按域名区分代理与直连。短连接和只有 IP 的目标可能看不到。查询涵盖各设备，请留意旁人和屏幕共享。最近 200 组记录仅保存在页面内存中，停止、离开页面、切到后台或满 5 分钟会自动清空。原来的规则列表和搜索在「控制面板 → 规则」。
 

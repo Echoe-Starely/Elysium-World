@@ -1,6 +1,6 @@
 # DNS 上游健康与域名校验诊断
 
-透明 UDP 连接只有目标 IP 时，World 可以从 QUIC 握手取得候选域名，再用当前配置的 DNS 核验原地址。排查这一步，需要区分服务器是否可达、应答能否用于本次分流，以及最终规则是否准许连接。
+透明连接只有目标 IP 时，World 可以从 TCP 的 TLS 握手或 UDP 的 QUIC 握手取得候选域名，再用当前配置的 DNS 核验原地址。排查这一步，需要区分服务器是否可达、应答能否用于本次分流，以及最终规则是否准许连接。
 
 ## 从哪里看
 
@@ -10,9 +10,22 @@
 | --- | --- |
 | `dnsUpstreams` | 当前 DNS 配置的各个上游状态。按配置顺序列出 `primary`、`fallback`、`bootstrap`、`front`、`direct`。另列前 8 个策略池 `rules` 和省略数 `rulePoolsOmitted`。 |
 | `dnsVerification.failures` | 当前核心进程内，按 TCP 或 UDP、失败原因、选池原因和地址族归类的 DNS 核验失败。每行有累计数 `count`、最近和最高耗时 `lastMs`、`peakMs`。 |
+| `domainRecovery` | 透明 TCP 的域名恢复结果及下述加密 DNS 复核计数。 |
 | `udpPolicyRejections.groups[].dnsFailure` | [透明 UDP 拒绝记录](UDP_REJECTIONS.md)中对应的失败细节。先看来源和增量，再与上游状态对照。没有相关错误时为 `null`。 |
 
 上游状态随 DNS 策略实例重建而重置。不同池中分别配置的相同地址可以有不同状态。比较历史总数前核对 `instance`，比较上游还要核对活动配置和代次。状态响应接近大小上限时，先省略 `dnsUpstreams`，再省略 `dnsVerification`。字段缺失不代表全部正常。新增字段不记录域名、上游地址、URL、原始报错或报文正文。拒绝组仍有来源 IP，分享时请遮盖。
+
+## 透明 HTTPS 的地址复核
+
+客户端使用独立 DNS 时，CDN 可能返回不同的地址。当前配置已返回可用的全公网结果、但不含客户端实际连接的 IP 时，World 可以再通过同一代理向 Google 加密 DNS 核对一次。默认仅对 `i.pximg.net` 启用，导入的配置也使用这个默认值。Google 会收到该域名和查询类型。查询不包含客户端地址、网页路径或原目标 IP。
+
+在已有的 `dns` 配置中设置 `tcp-google-doh-domains: []` 可关闭。自定义列表会替换默认值，最多 32 个完整域名，不接受通配符或 IP。旧版核心无法识别此选项。
+
+仅透明 TCP 443 的原始分流因缺少域名或无匹配规则而拒绝、且域名与 `dns.google` 都明确使用同一代理线路时，才尝试复核。直连、UDP、SOCKS 裸 IP、明确拒绝、原上游无有效答案、目标匹配 hosts 或专用 DNS 规则、按配置返回真实地址的域名均不使用这条路径。
+
+复核沿用原查询的 3 秒总时限，严格校验 HTTPS 证书、DNS 问题、别名链和应答地址。只有原 IP 精确命中且应答地址均为可用公网地址时才继续检查客户端的域名归属和当前策略。实际连接仍使用原 IP。复核结果不写入普通 DNS 缓存或客户端域名映射。每份策略最多保留 16 项内存记录，只有域名、IP 和代理路径均相同的成功结果才可复用，有效期不超过应答中最短 TTL 和 10 秒。
+
+检查 `domainRecovery` 的区间增量。发起复核会增加 `tcpRecheckStarted`，命中与复用分别增加 `tcpRecheckMatched`、`tcpRecheckCached`。未包含原地址、请求或校验失败、并发已满分别计入 `tcpRecheckDifferent`、`tcpRecheckFailed`、`tcpRecheckBusy`。复核未能证明原地址时仍按不匹配处理。最终结果应结合 `realVerified`、`realMismatch` 和 `policyRejectDetails` 判断。
 
 ## 为什么主 DNS 正常仍会拒绝
 

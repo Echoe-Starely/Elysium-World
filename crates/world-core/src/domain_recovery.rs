@@ -10,8 +10,10 @@ use tokio::net::TcpStream;
 use tokio::sync::Semaphore;
 use tokio::time::{Instant, sleep, timeout_at};
 
+mod tcp;
 #[cfg(test)]
 mod tests;
+pub(crate) use tcp::ProofCache;
 
 const INSPECTION_BUDGET: Duration = Duration::from_secs(1);
 const LOOKUP_BUDGET: Duration = Duration::from_secs(3);
@@ -27,6 +29,12 @@ pub(crate) struct Counts {
     fake_mismatch: Counter,
     real_verified: Counter,
     real_mismatch: Counter,
+    tcp_recheck_started: Counter,
+    tcp_recheck_matched: Counter,
+    tcp_recheck_cached: Counter,
+    tcp_recheck_different: Counter,
+    tcp_recheck_failed: Counter,
+    tcp_recheck_busy: Counter,
     lookup_failed: Counter,
     attribution_changed: Counter,
 }
@@ -210,11 +218,16 @@ pub(crate) async fn verify(
         LookupFailed(failure)
     })?;
     // route_addresses already checked every address against connected networks.
-    if !answers.contains(&ip)
+    if answers.is_empty()
         || !answers
             .iter()
             .copied()
             .all(dns::provider_hosts::public_address)
+    {
+        return Err(Mismatch);
+    }
+    if !answers.contains(&ip)
+        && (udp || !tcp::confirm(snapshot, &policy, peer, &verified, ip, end).await)
     {
         return Err(Mismatch);
     }

@@ -70,6 +70,11 @@ struct Config {
     fallback_filter: Filters,
     fallback_lazy_query: bool,
     fallback_through_proxy: bool,
+    #[serde(default = "default_tcp_google_doh_domains")]
+    tcp_google_doh_domains: Vec<String>,
+}
+fn default_tcp_google_doh_domains() -> Vec<String> {
+    vec!["i.pximg.net".into()]
 }
 enum Pattern {
     Suffix(String),
@@ -152,6 +157,8 @@ pub(crate) struct Policy {
     cache: Mutex<super::cache::Cache>,
     real: Mutex<HashMap<(IpAddr, IpAddr), RealEntry>>,
     route_queries: tokio::sync::Semaphore,
+    tcp_google_doh_domains: Vec<String>,
+    pub(crate) tcp_proof: crate::domain_recovery::ProofCache,
 }
 struct RealEntry {
     names: Vec<(String, Instant)>,
@@ -345,6 +352,21 @@ impl Policy {
             }
         }
         let dns_ipv6 = ipv6 && cfg.ipv6.unwrap_or(false);
+        // Exact names only. An empty list disables independent verification.
+        let mut tcp_google_doh_domains = cfg.tcp_google_doh_domains;
+        if tcp_google_doh_domains.len() > 32 {
+            return Err(invalid("too many TCP verification domains"));
+        }
+        for name in &mut tcp_google_doh_domains {
+            name.make_ascii_lowercase();
+            if name.ends_with('.')
+                || !crate::hello::routable_name(name)
+                || crate::Target::new(name, 443)?.domain().is_none()
+                || name == "dns.google"
+            {
+                return Err(invalid("invalid TCP verification domain"));
+            }
+        }
         let http = Client::builder()
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
@@ -387,7 +409,20 @@ impl Policy {
             )),
             real: Mutex::default(),
             route_queries: tokio::sync::Semaphore::new(64),
+            tcp_google_doh_domains,
+            tcp_proof: Default::default(),
         })))
+    }
+    pub(crate) fn tcp_recheck_domain(&self, name: &str) -> Option<usize> {
+        let index = self.tcp_google_doh_domains.iter().position(|s| s == name)?;
+        // Explicit DNS bindings and per-domain resolvers remain authoritative.
+        if self.real_answer(name)
+            || self.has_exact_host("dns.google")
+            || self.rules.iter().any(|(rule, _)| rule.matches(name))
+        {
+            return None;
+        }
+        Some(index)
     }
     pub(crate) fn has_exact_host(&self, name: &str) -> bool {
         self.hosts.contains_key(name) || self.aliases.contains_key(name)

@@ -5,6 +5,7 @@ mod ipv6_udp;
 mod map;
 pub(crate) mod policy;
 pub(crate) mod provider_hosts;
+pub(crate) mod recheck;
 #[cfg(test)]
 mod tests;
 mod upstream;
