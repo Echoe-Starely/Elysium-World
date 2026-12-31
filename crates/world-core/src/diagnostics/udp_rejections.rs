@@ -24,6 +24,7 @@ struct Key {
     reason: RejectReason,
     initial: bool,
     recovery: &'static str,
+    dns_failure: Option<crate::dns::verification::Failure>,
 }
 
 impl Key {
@@ -41,6 +42,7 @@ impl Key {
             port: destination.port(),
             reason,
             initial,
+            dns_failure: None,
             recovery: match recovery {
                 "not-attempted"
                 | "busy"
@@ -124,6 +126,7 @@ impl History {
                     "reason": key.reason.label(),
                     "quicInitial": key.initial,
                     "recovery": key.recovery,
+                    "dnsFailure": key.dns_failure,
                     "count": group.count,
                     "firstAgeMs": now.duration_since(group.first).as_millis() as u64,
                     "lastAgeMs": now.duration_since(group.last).as_millis() as u64,
@@ -141,9 +144,11 @@ pub(crate) fn record_udp_rejection(
     reason: RejectReason,
     initial: bool,
     recovery: &'static str,
+    dns_failure: Option<crate::dns::verification::Failure>,
 ) {
     super::Source::TransparentUdp.policy_reject(reason);
-    let key = Key::new(client, destination, reason, initial, recovery);
+    let mut key = Key::new(client, destination, reason, initial, recovery);
+    key.dns_failure = dns_failure;
     let mut history = HISTORY.lock().expect("UDP rejection history lock poisoned");
     history.record(key, Instant::now());
 }
@@ -242,6 +247,34 @@ mod tests {
         for raw in ["203.0.113.7", "2001:db8::7", "private.example"] {
             assert!(!text.contains(raw));
         }
+    }
+
+    #[test]
+    fn split_timeout_and_transport_errors_without_disclosing_the_query() {
+        use crate::dns::verification::Failure;
+        let mut history = History::default();
+        let now = Instant::now();
+        for reason in [
+            std::io::ErrorKind::TimedOut,
+            std::io::ErrorKind::ConnectionRefused,
+        ] {
+            history.record(
+                Key {
+                    recovery: "lookup-failed",
+                    dns_failure: Some(Failure::classify(&std::io::Error::new(
+                        reason,
+                        "sensitive.example",
+                    ))),
+                    ..sample(443)
+                },
+                now,
+            );
+        }
+        let v = history.value(now);
+        assert_eq!(v["groups"].as_array().unwrap().len(), 2);
+        assert_eq!(v["groups"][0]["dnsFailure"]["reason"], "transport");
+        assert_eq!(v["groups"][1]["dnsFailure"]["reason"], "query-timeout");
+        assert!(!v.to_string().contains("sensitive.example"));
     }
 
     #[test]

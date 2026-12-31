@@ -315,7 +315,11 @@ pub(crate) fn instance() -> &'static str {
     &INSTANCE
 }
 
-pub(crate) fn status(standby: Option<&crate::preconnect::Standby>, capacity: &crate::capacity::FlowCapacity) -> Value {
+pub(crate) fn status(
+    standby: Option<&crate::preconnect::Standby>,
+    capacity: &crate::capacity::FlowCapacity,
+    dns: Option<&crate::dns::Policy>,
+) -> Value {
     let mut failures = Vec::new();
     for (source, stages) in SOURCES.iter().zip(&FAILURES) {
         for (stage, counts) in STAGES.iter().zip(stages) {
@@ -348,6 +352,8 @@ pub(crate) fn status(standby: Option<&crate::preconnect::Standby>, capacity: &cr
     let udp_policy_rejections = Value::Null;
     json!({ "version": 1, "instance": instance(), "failures": failures, "policyRejects": policy_rejects, "policyRejectDetails": policy_reject_details, "admissionDenials": admission, "flowCapacity": capacity,
         "domainRecovery": &*crate::domain_recovery::COUNTS,
+        "dnsUpstreams": dns.map(crate::dns::Policy::upstream_status),
+        "dnsVerification": crate::dns::verification::snapshot(),
         "udpDomainRecovery": &*crate::domain_recovery::UDP_COUNTS,
         "udpPolicyRejections": udp_policy_rejections,
         "udpIngress": { "ipv4": udp_ingress(true), "ipv6": udp_ingress(false) },

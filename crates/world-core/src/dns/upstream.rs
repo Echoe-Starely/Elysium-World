@@ -21,6 +21,9 @@ use tokio::{
     time::{Instant, timeout, timeout_at},
 };
 
+#[path = "health.rs"]
+mod health;
+
 const LIMIT: usize = 65535;
 const DEADLINE: Duration = Duration::from_secs(4);
 tokio::task_local! {
@@ -30,6 +33,56 @@ tokio::task_local! {
 
 pub(super) fn invalid(reason: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, reason)
+}
+
+#[derive(Debug)]
+struct CoolingDown;
+
+impl std::fmt::Display for CoolingDown {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("DNS upstream pool is cooling down")
+    }
+}
+impl std::error::Error for CoolingDown {}
+
+pub(super) fn is_cooling_down(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .is_some_and(|cause| cause.is::<CoolingDown>())
+}
+
+pub(super) fn is_transport_failure(error: &io::Error) -> bool {
+    is_cooling_down(error)
+        || matches!(
+            error.kind(),
+            io::ErrorKind::TimedOut
+                | io::ErrorKind::ConnectionAborted
+                | io::ErrorKind::ConnectionReset
+                | io::ErrorKind::NotConnected
+                | io::ErrorKind::NetworkUnreachable
+                | io::ErrorKind::HostUnreachable
+                | io::ErrorKind::AddrNotAvailable
+                | io::ErrorKind::ConnectionRefused
+                | io::ErrorKind::BrokenPipe
+        )
+}
+
+// Keep explicit DNS replies and TLS validation failures distinct from
+// transport errors. Never include the reqwest error (it may contain a URL).
+fn doh_error(error: reqwest::Error) -> io::Error {
+    if error.is_timeout() {
+        return io::ErrorKind::TimedOut.into();
+    }
+    let mut cause = std::error::Error::source(&error);
+    while let Some(err) = cause {
+        if let Some(io) = err.downcast_ref::<io::Error>()
+            && is_transport_failure(io)
+        {
+            return io.kind().into();
+        }
+        cause = err.source();
+    }
+    invalid("DNS over HTTPS connection failed")
 }
 
 pub(super) fn temporary_dns_error(error: &io::Error) -> bool {
@@ -45,6 +98,7 @@ pub(super) fn temporary_dns_error(error: &io::Error) -> bool {
             | io::ErrorKind::HostUnreachable
             | io::ErrorKind::AddrNotAvailable
             | io::ErrorKind::ConnectionRefused
+            | io::ErrorKind::BrokenPipe
             | io::ErrorKind::NotFound
     )
 }
@@ -64,14 +118,23 @@ fn validate(query: &Message, wire: &[u8]) -> io::Result<Message> {
         || m.op_code() != OpCode::Query
         || m.id() != query.id()
         || m.queries() != query.queries()
-        || !matches!(
-            m.response_code(),
-            ResponseCode::NoError | ResponseCode::NXDomain
-        )
     {
         return Err(invalid("DNS server returned an unusable response"));
     }
-    Ok(m)
+    match m.response_code() {
+        ResponseCode::NoError | ResponseCode::NXDomain => Ok(m),
+        code => {
+            let reason = match code {
+                ResponseCode::ServFail => "server-failure",
+                ResponseCode::Refused => "server-refused",
+                _ => "invalid-response",
+            };
+            Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                super::verification::Failure::local(reason),
+            ))
+        }
+    }
 }
 pub(super) fn addresses(m: &Message) -> Vec<IpAddr> {
     let Some(q) = m.query() else {
@@ -148,12 +211,54 @@ async fn framed(
     Ok(reply)
 }
 #[derive(Clone)]
-pub(super) enum Server {
+enum Endpoint {
     Plain(SocketAddr),
     Tls(SocketAddr, tokio_rustls::TlsConnector),
     Https(Url),
 }
+
+// State belongs to one configured upstream. Clones used by concurrent
+// exchanges share it. A new profile starts with a fresh set of servers.
+#[derive(Clone)]
+pub(super) struct Server {
+    endpoint: Endpoint,
+    health: Arc<health::Health>,
+}
 impl Server {
+    fn new(endpoint: Endpoint) -> Self {
+        Self {
+            endpoint,
+            health: Arc::default(),
+        }
+    }
+
+    pub(super) fn tls(address: SocketAddr, connector: tokio_rustls::TlsConnector) -> Self {
+        Self::new(Endpoint::Tls(address, connector))
+    }
+
+    pub(super) fn plain_addr(&self) -> Option<&SocketAddr> {
+        match &self.endpoint {
+            Endpoint::Plain(addr) => Some(addr),
+            _ => None,
+        }
+    }
+
+    pub(super) fn is_https(&self) -> bool {
+        matches!(self.endpoint, Endpoint::Https(_))
+    }
+
+    pub(super) fn cooling_down(&self) -> bool {
+        self.health.cooling_down()
+    }
+
+    pub(super) fn health_snapshot(&self) -> serde_json::Value {
+        self.health.snapshot(match self.endpoint {
+            Endpoint::Plain(_) => "udp",
+            Endpoint::Tls(..) => "tls",
+            Endpoint::Https(_) => "https",
+        })
+    }
+
     pub(super) fn parse(s: &str) -> io::Result<Self> {
         if let Some(url) = s.strip_prefix("https://") {
             let u = Url::parse(s).map_err(|_| invalid("invalid DNS over HTTPS server"))?;
@@ -165,7 +270,7 @@ impl Server {
             {
                 return Err(invalid("unsupported DNS over HTTPS option"));
             }
-            return Ok(Self::Https(u));
+            return Ok(Self::new(Endpoint::Https(u)));
         }
         let tls = s.starts_with("tls://");
         let port = if tls { 853 } else { 53 };
@@ -191,12 +296,12 @@ impl Server {
             return Err(invalid("invalid DNS server address"));
         }
         if tls {
-            Ok(Self::Tls(
+            Ok(Self::tls(
                 server,
                 Arc::new(crate::tls::client_config(None)?).into(),
             ))
         } else {
-            Ok(Self::Plain(server))
+            Ok(Self::new(Endpoint::Plain(server)))
         }
     }
 }
@@ -206,21 +311,46 @@ pub(super) async fn exchange(
     query: Message,
     via_chain: bool,
 ) -> io::Result<Message> {
+    exchange_with_preference(servers, client, query, via_chain, None).await
+}
+
+// An eligible fallback can restore the original deadline for pending primary
+// attempts. A transport reaching that deadline is a real health observation,
+// unlike cancellation because another endpoint won the same pool race.
+pub(super) async fn exchange_with_preference(
+    servers: &[Server],
+    client: Option<&Client>,
+    query: Message,
+    via_chain: bool,
+    preference: Option<watch::Receiver<Option<Instant>>>,
+) -> io::Result<Message> {
     let per_pool_deadline = Instant::now() + DEADLINE;
     let deadline = QUERY_DEADLINE
         .try_with(|deadline| (*deadline).min(per_pool_deadline))
         .unwrap_or(per_pool_deadline);
+    if deadline <= Instant::now() {
+        return Err(io::ErrorKind::TimedOut.into());
+    }
     let encoded = Arc::new(query.to_vec().map_err(|_| invalid("invalid DNS query"))?);
     let query = Arc::new(query);
     let mut tasks = JoinSet::new();
-    for server in servers.iter().cloned() {
+    for server in servers {
+        let Some(attempt) = server.health.begin(query.query().map(Query::query_type)) else {
+            continue;
+        };
+        let endpoint = server.endpoint.clone();
+        let preference = preference.clone();
         let (query, encoded, client) = (query.clone(), encoded.clone(), client.cloned());
         let chain = via_chain.then(super::chain).flatten();
         tasks.spawn(async move {
-            timeout_at(deadline, async move {
-                match server {
-                    Server::Plain(address) => plain(address, &query, &encoded).await,
-                    Server::Tls(address, connector) => {
+            let start = Instant::now();
+            if start >= deadline {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            let work = timeout_at(deadline, async move {
+                match endpoint {
+                    Endpoint::Plain(address) => plain(address, &query, &encoded).await,
+                    Endpoint::Tls(address, connector) => {
                         // A scoped proxy chain carries DoT through the selected
                         // front and landing when the upstream is unreachable or
                         // must stay unobservable from the domestic path. Without
@@ -238,7 +368,7 @@ pub(super) async fn exchange(
                         let stream = connector.connect(address.ip().into(), tcp).await?;
                         framed(stream, &query, &encoded).await
                     }
-                    Server::Https(url) => {
+                    Endpoint::Https(url) => {
                         let mut res = client
                             .ok_or_else(|| invalid("bootstrap DNS must use IP addresses"))?
                             .post(url)
@@ -247,13 +377,7 @@ pub(super) async fn exchange(
                             .body(encoded.as_ref().clone())
                             .send()
                             .await
-                            .map_err(|error| {
-                                if error.is_timeout() {
-                                    io::ErrorKind::TimedOut.into()
-                                } else {
-                                    invalid("DNS over HTTPS connection failed")
-                                }
-                            })?;
+                            .map_err(doh_error)?;
                         if !res.status().is_success()
                             || res.content_length().is_some_and(|n| n > LIMIT as u64)
                             || !res
@@ -269,17 +393,13 @@ pub(super) async fn exchange(
                             return Err(invalid("invalid DNS over HTTPS response"));
                         }
                         let mut body = Vec::new();
-                        while let Some(chunk) = res
-                            .chunk()
-                            .await
-                            .map_err(|error| {
-                                if error.is_timeout() {
-                                    io::ErrorKind::TimedOut.into()
-                                } else {
-                                    invalid("incomplete DNS response")
-                                }
-                            })?
-                        {
+                        while let Some(chunk) = res.chunk().await.map_err(|error| {
+                            if error.is_timeout() {
+                                io::ErrorKind::TimedOut.into()
+                            } else {
+                                invalid("incomplete DNS response")
+                            }
+                        })? {
                             if body.len() + chunk.len() > LIMIT {
                                 return Err(invalid("DNS response exceeds size limit"));
                             }
@@ -292,9 +412,35 @@ pub(super) async fn exchange(
                         Ok(reply)
                     }
                 }
-            })
-            .await?
+            });
+            let mut effective = deadline;
+            let result = if let Some(mut rx) = preference {
+                let cutoff = async {
+                    let limit = match rx.wait_for(Option::is_some).await {
+                        Ok(v) => v.unwrap_or(deadline).min(deadline),
+                        Err(_) => deadline,
+                    };
+                    tokio::time::sleep_until(limit).await;
+                    limit
+                };
+                tokio::select! {
+                    biased;
+                    r = work => r.unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into())),
+                    limit = cutoff => {
+                        effective = limit;
+                        Err(io::ErrorKind::TimedOut.into())
+                    }
+                }
+            } else {
+                work.await
+                    .unwrap_or_else(|_| Err(io::ErrorKind::TimedOut.into()))
+            };
+            attempt.finish(start, effective, &result);
+            result
         });
+    }
+    if tasks.is_empty() && !servers.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::WouldBlock, CoolingDown));
     }
     let mut tail_rx = TAIL_DEADLINE.try_with(Clone::clone).ok();
     let mut cap = tail_rx
@@ -358,10 +504,7 @@ pub(super) async fn exchange(
         }
     }
     Err(first_error.unwrap_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::NotFound,
-            "configured DNS servers failed",
-        )
+        io::Error::new(io::ErrorKind::NotFound, "configured DNS servers failed")
     }))
 }
 
@@ -410,7 +553,8 @@ impl Resolve for Bootstrap {
         Box::pin(async move {
             let servers = &servers;
             let name = &name;
-            let query = |kind| async move { exchange(servers, None, question(name, kind)?, false).await };
+            let query =
+                |kind| async move { exchange(servers, None, question(name, kind)?, false).await };
             let addresses: Vec<_> = families(query(RecordType::A), query(RecordType::AAAA), ipv6)
                 .await
                 .into_iter()

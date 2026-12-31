@@ -36,7 +36,7 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 | 自定义配置 | 可以导入自己的 YAML，保留原有配置并在配置列表里切换。 |
 | 运行诊断 | 在路由器上处理 DNS、TCP 和 UDP 流量，通过控制面板、规则和日志查看线路选择。 |
 
-World 1.1.15 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
+World 1.1.16 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
 
 ## 第一次配置
 
@@ -72,9 +72,9 @@ World 1.1.15 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC�
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.15 需要 Elysium OS r1294 或更高版本。** 本次更新会重新加载转发核心，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
+**World 1.1.16 需要 Elysium OS r1294 或更高版本。** 本次更新会重新加载转发核心，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
 
-本版改进了 UDP 域名恢复。部分 HTTP/3 连接只有目标 IP 时，World 会尝试通过当前 DNS 核实握手中的域名，再按原有规则选择线路。原始目标地址不变。新增的[拒绝来源诊断](Documentation/UDP_REJECTIONS.md)可按设备地址、端口和恢复结果排查问题。
+本版改进了主备 DNS 查询和故障恢复。World 会暂时跳过连续失联的服务器，冷却结束后用实际查询检查能否恢复。若规则要求使用备用 DNS，而所有备用服务器均不可用，无法核实域名的连接仍会被拒绝。可结合 [DNS 上游健康状态](Documentation/DNS_HEALTH.md)与[拒绝来源诊断](Documentation/UDP_REJECTIONS.md)查看具体原因。
 
 打开 World 或按 F5 后，主页收到运行状态就会显示开关。控制面板和规则页会核对运行配置，暂时读不到数据时会重试，不再把读取失败显示为 0 条规则。切回订阅页会保留当前表单和草稿。主动刷新配置列表或重新选择配置时，页面会核对源文件。未保存的草稿只在当前页面中保留，请在按 F5 或安装更新前保存。
 
@@ -116,6 +116,8 @@ export WORLD_API="$PWD/.tmp/world-api-target/x86_64-unknown-linux-musl/release/w
 ### 本地测试
 
 排查 UDP 丢包时，可对照[透明 UDP 接收与丢包诊断](Documentation/UDP_INGRESS.md)核对监听容量、分流队列和隔离测试结果。
+
+排查域名校验失败时，可查看 [DNS 上游健康与故障恢复](Documentation/DNS_HEALTH.md)，区分主备解析路径、查询超时、上游冷却和地址校验结果。
 
 在仓库根目录执行。使用支持 Rust 2024 的 Linux 工具链，准备 C 编译器和 Cargo。首次构建需要获取锁定的 crates 和 Git 依赖，缓存完整后可加 `--offline`。
 

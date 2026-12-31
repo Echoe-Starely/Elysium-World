@@ -1,6 +1,7 @@
 use super::upstream::{
     Bootstrap, QUERY_DEADLINE, Server, addresses, exchange, invalid, question, temporary_dns_error,
 };
+use super::verification::Failure;
 use crate::profile::resources::{Resource, Resources};
 use hickory_proto::{
     op::{Message, MessageType, ResponseCode},
@@ -23,6 +24,7 @@ use std::{
 use tokio::time::Instant as TokioInstant;
 
 tokio::task_local! { static DIAL_DEADLINE: TokioInstant; }
+tokio::task_local! { static PRIMARY_PREFERENCE: (TokioInstant, IpAddr); }
 
 pub(crate) fn with_dial_budget<F: Future>(
     remaining: Duration,
@@ -136,6 +138,7 @@ pub(crate) struct Policy {
     aliases: BTreeMap<String, String>,
     rules: Vec<(Pattern, Vec<Server>)>,
     main: Vec<Server>,
+    bootstrap: Vec<Server>,
     direct: Vec<Server>,
     direct_policy: bool,
     front: Vec<Server>,
@@ -171,8 +174,10 @@ pub(crate) fn system_hosts() -> BTreeMap<String, Vec<IpAddr>> {
             let mut parts = line.split('#').next().unwrap_or("").split_whitespace();
             if let Some(ip) = parts.next().and_then(|s| s.parse::<IpAddr>().ok()) {
                 for name in parts {
-                    hosts.entry(name.trim_end_matches('.').to_ascii_lowercase())
-                        .or_insert_with(Vec::new).push(ip);
+                    hosts
+                        .entry(name.trim_end_matches('.').to_ascii_lowercase())
+                        .or_insert_with(Vec::new)
+                        .push(ip);
                 }
             }
         }
@@ -224,21 +229,18 @@ impl Policy {
         // An IP-addressed upstream can resolve a named DoH server without
         // asking the system resolver, preserving its declared transport.
         let bootstrap = if cfg.default_nameserver.is_empty() {
-            main.iter()
-                .filter(|s| !matches!(s, Server::Https(_)))
-                .cloned()
-                .collect()
+            main.iter().filter(|s| !s.is_https()).cloned().collect()
         } else {
             servers(&cfg.default_nameserver)?
         };
         let self_listener = |s: &Server| {
-            matches!(s, Server::Plain(addr) if addr.ip().is_loopback()
+            matches!(s.plain_addr(), Some(addr) if addr.ip().is_loopback()
             && cfg.listen.is_some_and(|local| local == *addr || (local.ip().is_unspecified() && local.is_ipv4() == addr.is_ipv4() && local.port()==addr.port())))
         };
         if main.is_empty() {
             return Err(invalid("DNS policy requires at least one nameserver"));
         }
-        if bootstrap.is_empty() || bootstrap.iter().any(|s| matches!(s, Server::Https(_))) {
+        if bootstrap.is_empty() || bootstrap.iter().any(Server::is_https) {
             return Err(invalid("DNS policy requires numeric bootstrap resolvers"));
         }
         let check_external = |pool: &[Server]| {
@@ -292,7 +294,11 @@ impl Policy {
                 )
             })
             .transpose()?;
-        let mut hosts = if cfg.use_system_hosts.unwrap_or(true) { system_hosts() } else { BTreeMap::new() };
+        let mut hosts = if cfg.use_system_hosts.unwrap_or(true) {
+            system_hosts()
+        } else {
+            BTreeMap::new()
+        };
         let mut aliases = BTreeMap::new();
         if cfg.use_hosts.unwrap_or(true)
             && let Some(raw) = doc.get("hosts")
@@ -363,6 +369,7 @@ impl Policy {
             aliases,
             rules,
             main,
+            bootstrap,
             direct,
             direct_policy: cfg.direct_nameserver_follow_policy,
             front,
@@ -433,7 +440,10 @@ impl Policy {
             if entry.overflow_until.is_some_and(|expires| expires <= now) {
                 entry.overflow_until = None;
             }
-            if let Some((_, expires)) = entry.names.iter_mut().find(|(existing, _)| existing == name)
+            if let Some((_, expires)) = entry
+                .names
+                .iter_mut()
+                .find(|(existing, _)| existing == name)
             {
                 *expires = (*expires).max(until);
             } else if entry.names.len() < 16 {
@@ -496,20 +506,39 @@ impl Policy {
         }
         Ok(RealLookup::Ambiguous(candidates))
     }
+    pub(crate) fn upstream_status(&self) -> Value {
+        // Configuration order is the identifier. Cap rule details independently
+        // of the number of patterns and never expose the names they match.
+        fn rows(pool: &[Server]) -> Vec<Value> {
+            pool.iter().map(Server::health_snapshot).collect()
+        }
+        let rules: Vec<_> = self.rules.iter().take(8).map(|(_, p)| rows(p)).collect();
+        serde_json::json!({
+            "primary": rows(&self.main), "fallback": rows(&self.fallback),
+            "direct": rows(&self.direct), "front": rows(&self.front),
+            "bootstrap": rows(&self.bootstrap), "rules": rules,
+            "rulePoolsOmitted": self.rules.len().saturating_sub(8)
+        })
+    }
+
     async fn ask(&self, servers: &[Server], q: &Message, via_chain: bool) -> io::Result<Message> {
         exchange(servers, Some(&self.http), q.clone(), via_chain).await
     }
     async fn lookup_remote(&self, p: Purpose, name: &str, q: &Message) -> io::Result<Message> {
+        let kind = q.query().expect("constructed DNS question").query_type();
+        let selected = |result: io::Result<Message>, path| {
+            result.map_err(|e| Failure::selected(e, path, kind))
+        };
         if p == Purpose::Front && !self.front.is_empty() {
-            return self.ask(&self.front, q, false).await;
+            return selected(self.ask(&self.front, q, false).await, "front");
         }
         if (p != Purpose::Direct || self.direct_policy || self.direct.is_empty())
             && let Some((_, pool)) = self.rules.iter().find(|(r, _)| r.matches(name))
         {
-            return self.ask(pool, q, false).await;
+            return selected(self.ask(pool, q, false).await, "nameserver-policy");
         }
         if p == Purpose::Direct && !self.direct.is_empty() {
-            return self.ask(&self.direct, q, false).await;
+            return selected(self.ask(&self.direct, q, false).await, "direct");
         }
         if self.fallback.is_empty()
             || !matches!(
@@ -517,19 +546,75 @@ impl Policy {
                 Some(RecordType::A | RecordType::AAAA)
             )
         {
-            return self.ask(&self.main, q, false).await;
+            return selected(self.ask(&self.main, q, false).await, "primary");
         }
         if self.fallback_domain.iter().any(|r| r.matches(name)) {
-            return self.ask(&self.fallback, q, self.fallback_through_proxy).await;
+            return selected(
+                self.ask(&self.fallback, q, self.fallback_through_proxy)
+                    .await,
+                "fallback-domain",
+            );
         }
-        let primary = self.ask(&self.main, q, false);
+        let now = TokioInstant::now();
+        let remaining = QUERY_DEADLINE
+            .try_with(|d| d.saturating_duration_since(now))
+            .ok();
+        let preference = PRIMARY_PREFERENCE.try_with(|v| *v).ok();
+        let (notify, cutoff) = if !self.lazy_fallback && preference.is_some() {
+            let (tx, rx) = tokio::sync::watch::channel(None);
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
+        let primary = async {
+            let ask = super::upstream::exchange_with_preference(
+                &self.main,
+                Some(&self.http),
+                q.clone(),
+                false,
+                cutoff,
+            );
+            if self.lazy_fallback
+                && !self.fallback.iter().all(Server::cooling_down)
+                && let (Some(left), Some((priority, _))) = (remaining, preference)
+            {
+                // Use the extra UDP verification time for a sequential retry.
+                // Ordinary lookups keep their original primary deadline.
+                let end = (priority + Duration::from_millis(25)).min(now + left);
+                QUERY_DEADLINE.scope(end, ask).await
+            } else {
+                ask.await
+            }
+        };
         let backup = self.ask(&self.fallback, q, self.fallback_through_proxy);
         tokio::pin!(primary, backup);
-        let (primary, ready) = if self.lazy_fallback {
-            (primary.await, None)
-        } else {
-            tokio::select! {p=&mut primary=>(p,None),f=&mut backup=>(primary.await,Some(f))}
-        };
+        let (primary, ready) =
+            if self.lazy_fallback || self.fallback.iter().all(Server::cooling_down) {
+                (primary.await, None)
+            } else {
+                // Avoid speculative fallback traffic for fast primary replies. A
+                // filtered answer or a failed primary starts fallback immediately.
+                let delay =
+                    Duration::from_millis(40).min(remaining.unwrap_or(Duration::from_secs(4)) / 8);
+                tokio::select! {
+                    biased;
+                    p = &mut primary => (p, None),
+                    _ = tokio::time::sleep(delay) => tokio::select! {
+                        p = &mut primary => (p, None),
+                        f = &mut backup => {
+                            // Do not turn a previously timely backup into a 700 ms
+                            // wait when the primary is silent. Only a usable answer
+                            // can shorten the extra verification window.
+                            if let (Some((until, ip)), Some(tx)) = (preference, notify)
+                                && usable_for_verification(&f, ip, kind)
+                            {
+                                let _ = tx.send(Some(until));
+                            }
+                            (primary.await, Some(f))
+                        },
+                    }
+                }
+            };
         if let Ok(response) = &primary {
             let ips = addresses(response);
             if !ips.is_empty()
@@ -547,15 +632,22 @@ impl Policy {
             Ok(reply) if reply.response_code() == ResponseCode::NoError && addresses(reply).is_empty()
         );
         let definitive_primary = match &primary {
-            Ok(reply) => reply.response_code() != ResponseCode::NoError || addresses(reply).is_empty(),
+            Ok(reply) => {
+                reply.response_code() != ResponseCode::NoError || addresses(reply).is_empty()
+            }
             Err(error) => !temporary_dns_error(error),
         };
         if (definitive_primary && backup.as_ref().err().is_some_and(temporary_dns_error))
             || (empty_primary && backup.is_err())
         {
-            return primary;
+            return selected(primary, "primary");
         }
-        backup
+        let path = match &primary {
+            Err(_) => "fallback-primary-error",
+            Ok(reply) if addresses(reply).is_empty() => "fallback-primary-empty",
+            _ => "fallback-filtered",
+        };
+        selected(backup, path)
     }
     pub async fn lookup(&self, p: Purpose, name: &str, kind: RecordType) -> io::Result<Message> {
         let original = name;
@@ -633,7 +725,24 @@ impl Policy {
         Ok(m)
     }
     pub(crate) async fn route_addresses(&self, name: &str) -> io::Result<Vec<IpAddr>> {
-        self.checked_addresses(Purpose::Client, name, true, self.ipv6)
+        self.checked_addresses(Purpose::Client, name, true, self.ipv6, None)
+            .await
+    }
+    pub(crate) async fn verify_addresses(
+        &self,
+        name: &str,
+        expected: IpAddr,
+        end: TokioInstant,
+    ) -> io::Result<Vec<IpAddr>> {
+        // Verification already has a dedicated deadline. The caller dials the
+        // original IP afterwards, so there is no dial to fund from this slice.
+        let left = end.saturating_duration_since(TokioInstant::now());
+        let query_end = end - Duration::from_millis(50).min(left / 10);
+        PRIMARY_PREFERENCE
+            .scope(
+                (end - left / 2, expected),
+                self.checked_addresses(Purpose::Client, name, true, self.ipv6, Some(query_end)),
+            )
             .await
     }
     pub(crate) async fn complete_addresses(
@@ -641,7 +750,7 @@ impl Policy {
         purpose: Purpose,
         name: &str,
     ) -> io::Result<Vec<IpAddr>> {
-        self.checked_addresses(purpose, name, false, self.ipv6)
+        self.checked_addresses(purpose, name, false, self.ipv6, None)
             .await
     }
     async fn checked_addresses(
@@ -650,22 +759,26 @@ impl Policy {
         name: &str,
         allow_partial: bool,
         use_ipv6: bool,
+        verification: Option<TokioInstant>,
     ) -> io::Result<Vec<IpAddr>> {
-        const FAMILY_TAIL_WAIT: Duration = Duration::from_millis(800);
-        fn has_usable_addresses(result: &io::Result<Message>) -> bool {
-            let Ok(reply) = result else {
-                return false;
-            };
-            response_addresses(reply)
-                .ok()
-                .filter(|ips| !ips.is_empty())
-                .and_then(|ips| validate_policy_addresses(ips).ok())
-                .is_some()
-        }
+        let tail = |reply: &io::Result<Message>| {
+            let normal = TokioInstant::now() + Duration::from_millis(800);
+            PRIMARY_PREFERENCE
+                .try_with(|&(priority, ip)| {
+                    // Keep the old tail bound only after proving the original IP.
+                    // A fast answer for the wrong address family must not shorten it.
+                    if reply.as_ref().is_ok_and(|m| addresses(m).contains(&ip)) {
+                        priority.min(normal)
+                    } else {
+                        normal
+                    }
+                })
+                .unwrap_or(normal)
+        };
         let _permit = self
             .route_queries
             .try_acquire()
-            .map_err(|_| io::ErrorKind::WouldBlock)?;
+            .map_err(|_| io::Error::new(io::ErrorKind::WouldBlock, Failure::local("query-busy")))?;
         let (tail_tx, tail_rx) = tokio::sync::watch::channel(None);
         let name = name.trim_end_matches('.').to_ascii_lowercase();
         let resolve = super::upstream::TAIL_DEADLINE.scope(tail_rx, async {
@@ -678,13 +791,13 @@ impl Policy {
                         r4 = &mut v4 => {
                             if has_usable_addresses(&r4) {
                                 // Cap silent AAAA wait inside upstream queries without dropping primary NXDomain/ServFail.
-                                let _ = tail_tx.send(Some(TokioInstant::now() + FAMILY_TAIL_WAIT));
+                                let _ = tail_tx.send(Some(tail(&r4)));
                             }
                             (r4, v6.await)
                         }
                         r6 = &mut v6 => {
                             if has_usable_addresses(&r6) {
-                                let _ = tail_tx.send(Some(TokioInstant::now() + FAMILY_TAIL_WAIT));
+                                let _ = tail_tx.send(Some(tail(&r6)));
                             }
                             (v4.await, r6)
                         }
@@ -699,7 +812,10 @@ impl Policy {
             };
             validate_policy_addresses(addresses)
         });
-        if let Ok(deadline) = DIAL_DEADLINE.try_with(|&deadline| deadline) {
+        if let Some(end) = verification {
+            let end = DIAL_DEADLINE.try_with(|d| end.min(*d)).unwrap_or(end);
+            QUERY_DEADLINE.scope(end, resolve).await
+        } else if let Ok(deadline) = DIAL_DEADLINE.try_with(|&deadline| deadline) {
             let now = TokioInstant::now();
             // Use one budget for both families and resolver pools. Reserve the
             // rest of the caller's deadline for opening the selected path.
@@ -726,7 +842,7 @@ impl Policy {
                 .to_ascii_lowercase();
             // Only a hostname needs the multi-resolver DNS future. Avoid
             // reserving its workspace in every literal-IP dial.
-            Box::pin(self.checked_addresses(p, &name, true, self.ipv6 && self.front_ipv6))
+            Box::pin(self.checked_addresses(p, &name, true, self.ipv6 && self.front_ipv6, None))
                 .await?
         };
         let peers = ips
@@ -761,6 +877,28 @@ pub(crate) fn safe_policy_destination(ip: IpAddr) -> bool {
         }
 }
 
+fn has_usable_addresses(result: &io::Result<Message>) -> bool {
+    result
+        .as_ref()
+        .ok()
+        .and_then(|reply| response_addresses(reply).ok())
+        .filter(|ips| !ips.is_empty())
+        .and_then(|ips| validate_policy_addresses(ips).ok())
+        .is_some()
+}
+
+fn usable_for_verification(
+    result: &io::Result<Message>,
+    expected: IpAddr,
+    kind: RecordType,
+) -> bool {
+    has_usable_addresses(result)
+        && (expected.is_ipv4() != (kind == RecordType::A)
+            || result
+                .as_ref()
+                .is_ok_and(|reply| addresses(reply).contains(&expected)))
+}
+
 fn response_addresses(message: &Message) -> io::Result<Vec<IpAddr>> {
     match message.response_code() {
         ResponseCode::NoError => Ok(addresses(message)
@@ -769,7 +907,7 @@ fn response_addresses(message: &Message) -> io::Result<Vec<IpAddr>> {
             .collect()),
         ResponseCode::NXDomain => Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "DNS name does not exist",
+            Failure::local("nxdomain"),
         )),
         _ => Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -800,7 +938,9 @@ pub(crate) fn merge_family_results(
         };
     }
     if addresses.is_empty() {
-        return Err(temporary.unwrap_or_else(|| io::ErrorKind::NotFound.into()));
+        return Err(temporary.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, Failure::local("no-address"))
+        }));
     }
     Ok(addresses)
 }
@@ -812,7 +952,10 @@ pub(crate) fn validate_policy_addresses(addresses: Vec<IpAddr>) -> io::Result<Ve
     for ip in addresses {
         let ip = ip.to_canonical();
         if !safe_policy_destination(ip) {
-            return Err(io::ErrorKind::PermissionDenied.into());
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                Failure::local("unsafe-address"),
+            ));
         }
         if seen.insert(ip) {
             result.push(ip);
@@ -823,7 +966,10 @@ pub(crate) fn validate_policy_addresses(addresses: Vec<IpAddr>) -> io::Result<Ve
     }
     #[cfg(target_os = "linux")]
     if overlaps_local_link(&result)? {
-        return Err(io::ErrorKind::PermissionDenied.into());
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            Failure::local("local-address"),
+        ));
     }
     Ok(result)
 }

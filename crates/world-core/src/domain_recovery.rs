@@ -49,7 +49,7 @@ pub(crate) static UDP_COUNTS: LazyLock<UdpCounts> = LazyLock::new(Default::defau
 
 pub(crate) enum VerificationError {
     Unavailable,
-    LookupFailed,
+    LookupFailed(dns::verification::Failure),
     Mismatch,
     AttributionChanged,
 }
@@ -149,7 +149,7 @@ pub(super) async fn verified_name(
         return None;
     }
     let name = candidate(client, deadline).await?;
-    match verify(snapshot, peer, target, &name, deadline).await {
+    match verify(snapshot, peer, target, &name, deadline, false).await {
         Ok(verified) => {
             COUNTS.real_verified.inc();
             Some(verified)
@@ -157,7 +157,7 @@ pub(super) async fn verified_name(
         Err(reason) => {
             match reason {
                 VerificationError::Unavailable => COUNTS.unavailable.inc(),
-                VerificationError::LookupFailed => COUNTS.lookup_failed.inc(),
+                VerificationError::LookupFailed(_) => COUNTS.lookup_failed.inc(),
                 VerificationError::Mismatch => COUNTS.real_mismatch.inc(),
                 VerificationError::AttributionChanged => COUNTS.attribution_changed.inc(),
             }
@@ -173,6 +173,7 @@ pub(crate) async fn verify(
     target: &Target,
     name: &str,
     deadline: Instant,
+    udp: bool,
 ) -> Result<Target, VerificationError> {
     use VerificationError::*;
     let ip = target.ip().ok_or(Unavailable)?;
@@ -188,16 +189,26 @@ pub(crate) async fn verify(
     let verified = Target::new(name, target.port()).map_err(|_| Unavailable)?;
     let now = Instant::now();
     let end = deadline.min(now + LOOKUP_BUDGET);
-    let answers = dns::scope_chain(
-        snapshot.proxy_chain(),
-        dns::policy::with_dial_budget(
-            end.saturating_duration_since(now),
-            policy.route_addresses(name),
-        ),
-    );
-    let Ok(Ok(answers)) = timeout_at(end, answers).await else {
-        return Err(LookupFailed);
-    };
+    let answers = dns::scope_chain(snapshot.proxy_chain(), async {
+        if udp {
+            policy.verify_addresses(name, ip, end).await
+        } else {
+            dns::policy::with_dial_budget(
+                end.saturating_duration_since(now),
+                policy.route_addresses(name),
+            )
+            .await
+        }
+    });
+    let answers = match timeout_at(end, answers).await {
+        Ok(Ok(answers)) => Ok(answers),
+        Ok(Err(e)) => Err(dns::verification::Failure::classify(&e)),
+        Err(_) => Err(dns::verification::Failure::deadline()),
+    }
+    .map_err(|failure| {
+        dns::verification::record(if udp { "udp" } else { "tcp" }, failure, now.elapsed());
+        LookupFailed(failure)
+    })?;
     // route_addresses already checked every address against connected networks.
     if !answers.contains(&ip)
         || !answers

@@ -8,6 +8,7 @@ pub(crate) mod provider_hosts;
 #[cfg(test)]
 mod tests;
 mod upstream;
+pub(crate) mod verification;
 mod wire;
 
 use std::io::{self, ErrorKind};

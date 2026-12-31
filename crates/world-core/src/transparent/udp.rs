@@ -395,6 +395,7 @@ fn reject(
     errors: &Mutex<ErrorRate>,
     reason: RejectReason,
     recovery: &'static str,
+    failure: Option<dns::verification::Failure>,
 ) {
     crate::diagnostics::record_udp_rejection(
         peers.client.ip(),
@@ -402,6 +403,7 @@ fn reject(
         reason,
         quic_initial(peers.destination.port(), packet),
         recovery,
+        failure,
     );
     reject_initial(peers, packet, errors);
 }
@@ -436,7 +438,7 @@ async fn recover(
     packets: &mut mpsc::Receiver<Queued>,
     fragments: &mut Vec<Queued>,
     limit: Duration,
-) -> Result<Target, &'static str> {
+) -> Result<Target, (&'static str, Option<dns::verification::Failure>)> {
     let deadline = Instant::now() + limit.min(RECOVERY_LIMIT);
     let name = match timeout(
         FRAGMENT_WAIT.min(limit),
@@ -447,29 +449,33 @@ async fn recover(
         Ok(Some(name)) => name,
         Ok(None) => {
             UDP_COUNTS.unavailable.inc();
-            return Err("unavailable");
+            return Err(("unavailable", None));
         }
         Err(_) => {
             UDP_COUNTS.timeout.inc();
-            return Err("timeout");
+            return Err(("timeout", None));
         }
     };
-    match domain_recovery::verify(snapshot, peer, target, &name, deadline).await {
+    match domain_recovery::verify(snapshot, peer, target, &name, deadline, true).await {
         Ok(verified) => Ok(verified),
         Err(error) => {
+            let failure = match &error {
+                VerificationError::LookupFailed(detail) => Some(*detail),
+                _ => None,
+            };
             let (counter, label) = match error {
                 VerificationError::Unavailable => (&UDP_COUNTS.unavailable, "unavailable"),
-                VerificationError::LookupFailed if Instant::now() >= deadline => {
+                VerificationError::LookupFailed(_) if Instant::now() >= deadline => {
                     (&UDP_COUNTS.timeout, "timeout")
                 }
-                VerificationError::LookupFailed => (&UDP_COUNTS.lookup_failed, "lookup-failed"),
+                VerificationError::LookupFailed(_) => (&UDP_COUNTS.lookup_failed, "lookup-failed"),
                 VerificationError::Mismatch => (&UDP_COUNTS.mismatch, "mismatch"),
                 VerificationError::AttributionChanged => {
                     (&UDP_COUNTS.attribution_changed, "attribution-changed")
                 }
             };
             counter.inc();
-            Err(label)
+            Err((label, failure))
         }
     }
 }
@@ -525,13 +531,14 @@ impl NewFlow {
                 }
                 let verified = match result {
                     Ok(name) => name,
-                    Err(label) => {
+                    Err((label, failure)) => {
                         reject(
                             self.peers,
                             &first.bytes,
                             &self.errors,
                             RejectReason::MissingDomain,
                             label,
+                            failure,
                         );
                         return;
                     }
@@ -595,6 +602,7 @@ impl NewFlow {
                     &self.errors,
                     reject_reason,
                     recovery,
+                    None,
                 );
             }
             return;
@@ -1022,14 +1030,14 @@ impl Ingress {
                             UDP_COUNTS.attempted.inc();
                             let Some(identity) = initial::Identity::parse(&packet.bytes) else {
                                 UDP_COUNTS.unavailable.inc();
-                                reject(peers, &packet.bytes, &errors, RejectReason::MissingDomain, "unavailable");
+                                reject(peers, &packet.bytes, &errors, RejectReason::MissingDomain, "unavailable", None);
                                 continue;
                             };
                             let Some((slot, recovery_slot)) = RECOVERIES.try_acquire().ok()
                                 .and_then(|limit| lookups.clone().try_acquire_owned().ok().map(|slot| (slot, limit)))
                                 .filter(|_| packet.reserve_for_lookup(&lookup_bytes)) else {
                                 UDP_COUNTS.busy.inc();
-                                reject(peers, &packet.bytes, &errors, RejectReason::MissingDomain, "busy");
+                                reject(peers, &packet.bytes, &errors, RejectReason::MissingDomain, "busy", None);
                                 continue;
                             };
                             let connection = Arc::new(identity);

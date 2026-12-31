@@ -7,6 +7,9 @@ use std::path::PathBuf;
 #[path = "map_recovery_tests.rs"]
 mod map_recovery_tests;
 
+#[path = "failover_tests.rs"]
+mod failover_tests;
+
 struct Dir(PathBuf);
 impl Dir {
     fn new() -> Self {
@@ -791,7 +794,7 @@ async fn numeric_dot_checks_ip_certificate_and_exchanges_length_framed_dns() {
     let q = super::upstream::question("fixture.example", RecordType::A).unwrap();
     let target = Server::parse(&format!("tls://{addr}")).unwrap();
     assert!(exchange(&[target], None, q.clone(), false).await.is_err());
-    let verified = Server::Tls(addr, trusted.into());
+    let verified = Server::tls(addr, trusted.into());
     let reply = exchange(&[verified], None, q, false).await.unwrap();
     assert_eq!(
         super::upstream::addresses(&reply),

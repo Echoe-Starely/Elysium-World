@@ -22,6 +22,7 @@ impl Reply {
         let mut frame = serde_json::to_vec(&self)?;
         // Drop optional status fields newest first to keep previously readable replies.
         for name in [
+            "dnsUpstreams", "dnsVerification",
             "udpPolicyRejections", "udpDomainRecovery", "udpIngress", "domainRecovery",
             "flowCapacity", "admissionDenials",
         ] {
@@ -69,6 +70,25 @@ mod frame_tests {
 
     fn status(rows: &Value, padding: usize) -> Value {
         json!({"nodes": "x".repeat(padding), "diagnostics": {"recentDials": [], "recentDirectDials": rows}})
+    }
+
+    #[test]
+    fn trim_dns_health_and_failures_before_existing_rejection_history() {
+        let history = json!({"diagnostics":{"udpPolicyRejections":{"groups":[{"count":7}]}}});
+        let mut failures = history.clone();
+        failures["diagnostics"]["dnsVerification"] = json!({"failures":[{"count":4}]});
+        let mut all = failures.clone();
+        all["diagnostics"]["dnsUpstreams"] = json!({"primary":[{"state":"cooldown"}]});
+        for mut expected in [failures, history] {
+            let mut input = all.clone();
+            expected["nodes"] = json!("");
+            let size = Reply::Result(expected.clone()).into_frame().unwrap().len();
+            expected["nodes"] = "x".repeat(MANAGEMENT_FRAME_LIMIT - size).into();
+            input["nodes"] = expected["nodes"].clone();
+            let frame = Reply::Result(input).into_frame().unwrap();
+            assert_eq!(frame.len(), MANAGEMENT_FRAME_LIMIT);
+            assert_eq!(serde_json::from_slice::<Value>(&frame).unwrap()["result"], expected);
+        }
     }
 
     #[test]
