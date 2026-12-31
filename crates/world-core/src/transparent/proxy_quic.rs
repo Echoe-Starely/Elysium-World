@@ -10,7 +10,10 @@ use std::{
 };
 use tokio::time::Instant;
 
-const WINDOW: Duration = Duration::from_secs(60);
+const PATH_WINDOW: Duration = Duration::from_secs(60);
+// Allow intermittent retries just over a minute apart to corroborate a
+// failure of this target only. Never extend path-wide evidence with them.
+const TARGET_WINDOW: Duration = Duration::from_secs(90);
 const COOLDOWN: Duration = Duration::from_secs(30);
 const PATH_LIMIT: usize = 128;
 const TARGET_LIMIT: usize = 32;
@@ -48,14 +51,16 @@ struct Health {
     replies: u64,
     timeouts: u64,
     fast_fallbacks: u64,
+    intermittent_target_trips: u64,
 }
 
 impl Health {
     fn expire(&mut self, now: Instant) {
         self.successes
-            .retain(|(_, at)| now.duration_since(*at) < WINDOW);
-        self.misses
-            .retain(|m| now.duration_since(m.at) < if m.blocked { COOLDOWN } else { WINDOW });
+            .retain(|(_, at)| now.duration_since(*at) < PATH_WINDOW);
+        self.misses.retain(|m| {
+            now.duration_since(m.at) < if m.blocked { COOLDOWN } else { TARGET_WINDOW }
+        });
         if self.cooldown.is_some_and(|until| now >= until) {
             self.cooldown = None;
         }
@@ -78,11 +83,12 @@ impl Health {
         {
             return;
         }
-        if let Some(m) = self.misses.iter_mut().find(|m| m.target == trial.target) {
-            m.blocked = true;
-            m.at = now;
-            return;
-        }
+        // Keep one entry per target in order of last independent failure.
+        let previous = self
+            .misses
+            .iter()
+            .position(|m| m.target == trial.target)
+            .map(|i| self.misses.remove(i));
         if self.misses.len() == TARGET_LIMIT {
             self.misses.remove(0);
         }
@@ -90,17 +96,32 @@ impl Health {
             target: trial.target,
             attempt: trial.attempt,
             at: now,
-            blocked: false,
+            blocked: previous.is_some(),
         });
+        // A repeated target already counted in the current path window
+        // cannot add another vote. An older one casts a new vote now.
+        if previous
+            .as_ref()
+            .is_some_and(|m| now.duration_since(m.at) < PATH_WINDOW)
+        {
+            return;
+        }
         // A recent working destination is evidence against a path-wide
         // outage. Still let individual failing destinations fall back.
-        if self.misses.len() >= DISTINCT_TARGETS
+        if self
+            .misses
+            .iter()
+            .filter(|m| now.duration_since(m.at) < PATH_WINDOW)
+            .count()
+            >= DISTINCT_TARGETS
             && self
                 .last_reply
-                .is_none_or(|t| now.duration_since(t) >= WINDOW)
+                .is_none_or(|t| now.duration_since(t) >= PATH_WINDOW)
         {
             self.cooldown = Some(now + COOLDOWN);
             self.misses.clear();
+        } else if previous.is_some() {
+            self.intermittent_target_trips += 1;
         }
     }
 }
@@ -144,10 +165,11 @@ impl Detector {
             let state = if h.cooldown.is_some() { "cooldown" }
                 else if blocked > 0 { "partial" }
                 else if !h.misses.is_empty() { "suspect" }
-                else if h.last_reply.is_some_and(|at| now.duration_since(at) < WINDOW) { "reachable" }
+                else if h.last_reply.is_some_and(|at| now.duration_since(at) < PATH_WINDOW) { "reachable" }
                 else { "unknown" };
             json!({"path":path, "state":state, "replies":h.replies, "timeouts":h.timeouts,
                 "fastFallbacks":h.fast_fallbacks, "blockedTargets":blocked,
+                "intermittentTargetTrips":h.intermittent_target_trips,
                 "cooldownMs":h.cooldown.map_or(0, |t| t.saturating_duration_since(now).as_millis() as u64)})
         }).collect();
         json!({"paths":rows})

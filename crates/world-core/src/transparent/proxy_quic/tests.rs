@@ -103,7 +103,9 @@ async fn success_cancels_path_cooldown_and_guards_against_late_timeouts() {
     assert!(trial(&d, p, "site7.test", 14).fallback);
     trial(&d, p, "site8.test", 15).replied();
     assert!(trial(&d, p, "site7.test", 16).fallback);
-    advance(WINDOW).await;
+    advance(PATH_WINDOW).await;
+    assert_eq!(d.status()["paths"][0]["state"], "suspect");
+    advance(TARGET_WINDOW - PATH_WINDOW).await;
     assert_eq!(d.status()["paths"][0]["state"], "unknown");
 }
 
@@ -125,7 +127,7 @@ async fn memory_and_evidence_are_bounded() {
     let d = Arc::new(Detector::default());
     let p = Path::test_proxy("one", None);
     trial(&d, p, "a.test", 1).timed_out();
-    advance(WINDOW).await;
+    advance(PATH_WINDOW).await;
     trial(&d, p, "b.test", 2).timed_out();
     trial(&d, p, "c.test", 3).timed_out();
     assert!(!trial(&d, p, "a.test", 4).fallback);
@@ -140,4 +142,94 @@ async fn memory_and_evidence_are_bounded() {
         trial(&d, other, "other.test", 10);
     }
     assert_eq!(d.status()["paths"].as_array().unwrap().len(), PATH_LIMIT);
+}
+
+#[tokio::test(start_paused = true)]
+async fn intermittent_silence_trips_only_this_target_and_recovers_without_extension() {
+    let d = Arc::new(Detector::default());
+    let p = Path::test_proxy("one", Some("two"));
+    trial(&d, p, "image.test", 1).timed_out();
+    advance(Duration::from_millis(63327)).await;
+    let second = trial(&d, p, "image.test", 2);
+    assert!(!second.fallback);
+    let sibling = trial(&d, p, "image.test", 3);
+    second.timed_out();
+    let hint = trial(&d, p, "image.test", 4);
+    assert!(hint.fallback);
+    hint.fell_back();
+    assert!(!trial(&d, p, "other.test", 5).fallback);
+    let status = d.status();
+    let row = &status["paths"][0];
+    assert_eq!(row["state"], "partial");
+    assert_eq!(row["blockedTargets"], 1);
+    assert_eq!(row["intermittentTargetTrips"], 1);
+    assert_eq!(row["fastFallbacks"], 1);
+    assert_eq!(row["timeouts"], 2);
+    assert_eq!(row["cooldownMs"], 0);
+    assert!(!status.to_string().contains(".test"));
+    let other = Path::test_proxy("one", Some("three"));
+    assert!(!trial(&d, other, "image.test", 6).fallback);
+    advance(Duration::from_secs(1)).await;
+    sibling.timed_out();
+    advance(COOLDOWN - Duration::from_secs(1)).await;
+    let probe = trial(&d, p, "image.test", 7);
+    assert!(!probe.fallback);
+    probe.replied();
+    assert!(!trial(&d, p, "image.test", 8).fallback);
+}
+
+#[tokio::test(start_paused = true)]
+async fn target_and_path_windows_have_independent_cutoffs() {
+    for (gap_ms, blocked, intermittent) in [
+        (59999, true, 0),
+        (60000, true, 1),
+        (89999, true, 1),
+        (90000, false, 0),
+    ] {
+        let d = Arc::new(Detector::default());
+        let p = Path::test_proxy("one", None);
+        trial(&d, p, "a.test", 1).timed_out();
+        advance(Duration::from_millis(gap_ms)).await;
+        trial(&d, p, "a.test", 2).timed_out();
+        assert_eq!(trial(&d, p, "a.test", 3).fallback, blocked);
+        assert_eq!(
+            d.status()["paths"][0]["intermittentTargetTrips"],
+            intermittent
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn old_failure_has_no_path_vote_until_the_target_fails_again() {
+    let d = Arc::new(Detector::default());
+    let p = Path::test_proxy("one", None);
+    trial(&d, p, "a.test", 1).timed_out();
+    advance(PATH_WINDOW).await;
+    trial(&d, p, "b.test", 2).timed_out();
+    trial(&d, p, "c.test", 3).timed_out();
+    assert!(!trial(&d, p, "other.test", 4).fallback);
+    trial(&d, p, "a.test", 5).timed_out();
+    assert!(trial(&d, p, "other.test", 6).fallback);
+    let row = &d.status()["paths"][0];
+    assert_eq!(row["state"], "cooldown");
+    assert_eq!(row["intermittentTargetTrips"], 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn intermittent_retransmission_does_not_refresh_evidence_and_success_clears_it() {
+    let d = Arc::new(Detector::default());
+    let p = Path::test_proxy("one", None);
+    trial(&d, p, "a.test", 1).timed_out();
+    trial(&d, p, "b.test", 2).timed_out();
+    advance(Duration::from_secs(63)).await;
+    trial(&d, p, "a.test", 1).timed_out();
+    assert!(!trial(&d, p, "a.test", 3).fallback);
+    trial(&d, p, "b.test", 4).replied();
+    advance(Duration::from_secs(1)).await;
+    trial(&d, p, "b.test", 5).timed_out();
+    assert!(!trial(&d, p, "b.test", 6).fallback);
+    advance(Duration::from_secs(26)).await;
+    trial(&d, p, "a.test", 7).timed_out();
+    assert!(!trial(&d, p, "a.test", 8).fallback);
+    assert_eq!(d.status()["paths"][0]["intermittentTargetTrips"], 0);
 }

@@ -563,7 +563,13 @@ impl Policy {
     async fn ask(&self, servers: &[Server], q: &Message, via_chain: bool) -> io::Result<Message> {
         exchange(servers, Some(&self.http), q.clone(), via_chain).await
     }
-    async fn lookup_remote(&self, p: Purpose, name: &str, q: &Message) -> io::Result<Message> {
+    async fn lookup_remote(
+        &self,
+        p: Purpose,
+        name: &str,
+        q: &Message,
+        recheck: Option<&mut udp_recheck::Evidence>,
+    ) -> io::Result<Message> {
         let kind = q.query().expect("constructed DNS question").query_type();
         let selected = |result: io::Result<Message>, path| {
             result.map_err(|e| Failure::selected(e, path, kind))
@@ -587,12 +593,12 @@ impl Policy {
         {
             return selected(self.ask(&self.main, q, false).await, "primary");
         }
+        let (siblings, selection) = match recheck {
+            Some(e) => (Some(&mut e.remaining), Some(&mut e.selection)),
+            None => (None, None),
+        };
         if self.fallback_domain.iter().any(|r| r.matches(name)) {
-            return selected(
-                self.ask(&self.fallback, q, self.fallback_through_proxy)
-                    .await,
-                "fallback-domain",
-            );
+            return selected(self.ask_backup(q, siblings).await, "fallback-domain");
         }
         let now = TokioInstant::now();
         let remaining = QUERY_DEADLINE
@@ -612,6 +618,7 @@ impl Policy {
                 q.clone(),
                 false,
                 cutoff,
+                None,
             );
             if self.lazy_fallback
                 && !self.fallback.iter().all(Server::cooling_down)
@@ -625,7 +632,7 @@ impl Policy {
                 ask.await
             }
         };
-        let backup = self.ask(&self.fallback, q, self.fallback_through_proxy);
+        let backup = self.ask_backup(q, siblings);
         tokio::pin!(primary, backup);
         let (primary, ready) =
             if self.lazy_fallback || self.fallback.iter().all(Server::cooling_down) {
@@ -692,6 +699,9 @@ impl Policy {
             Ok(reply) if addresses(reply).is_empty() => "fallback-primary-empty",
             _ => "fallback-filtered",
         };
+        if let Some(selection) = selection {
+            selection.record(&primary);
+        }
         selected(backup, path)
     }
     pub async fn lookup(&self, p: Purpose, name: &str, kind: RecordType) -> io::Result<Message> {
@@ -755,7 +765,7 @@ impl Policy {
             }
             return Ok(m);
         }
-        let m = self.lookup_remote(p, name, &q).await?;
+        let m = self.lookup_remote(p, name, &q, None).await?;
         if m.response_code() == ResponseCode::NoError
             && let Some(ttl) = m
                 .answers()
@@ -788,29 +798,26 @@ impl Policy {
         let left = end.saturating_duration_since(TokioInstant::now());
         let query_end = end - Duration::from_millis(50).min(left / 10);
         PRIMARY_PREFERENCE
-            .scope(
-                udp_recheck::Trace::new(end - left / 2, expected),
-                async {
-                    let mut ips = self
-                        .checked_addresses(Purpose::Client, name, true, self.ipv6, Some(query_end))
-                        .await?;
-                    if !ips.contains(&expected)
-                        && self
-                            .confirm_udp(
-                                &name.trim_end_matches('.').to_ascii_lowercase(),
-                                expected,
-                                &ips,
-                                query_end,
-                            )
-                            .await
-                    {
-                        // Used only for the caller's exact-IP membership test.
-                        // The primary RRset, cache and reverse map stay untouched.
-                        ips.push(expected);
-                    }
-                    Ok(ips)
-                },
-            )
+            .scope(udp_recheck::Trace::new(end - left / 2, expected), async {
+                let mut ips = self
+                    .checked_addresses(Purpose::Client, name, true, self.ipv6, Some(query_end))
+                    .await?;
+                if !ips.contains(&expected)
+                    && self
+                        .confirm_udp(
+                            &name.trim_end_matches('.').to_ascii_lowercase(),
+                            expected,
+                            &ips,
+                            query_end,
+                        )
+                        .await
+                {
+                    // Used only for the caller's exact-IP membership test.
+                    // The primary RRset, cache and reverse map stay untouched.
+                    ips.push(expected);
+                }
+                Ok(ips)
+            })
             .await
     }
     pub(crate) async fn complete_addresses(

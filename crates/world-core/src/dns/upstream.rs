@@ -311,7 +311,7 @@ pub(super) async fn exchange(
     query: Message,
     via_chain: bool,
 ) -> io::Result<Message> {
-    exchange_with_preference(servers, client, query, via_chain, None).await
+    exchange_with_preference(servers, client, query, via_chain, None, None).await
 }
 
 // An eligible fallback can restore the original deadline for pending primary
@@ -323,6 +323,7 @@ pub(super) async fn exchange_with_preference(
     query: Message,
     via_chain: bool,
     preference: Option<watch::Receiver<Option<Instant>>>,
+    remaining: Option<&mut JoinSet<io::Result<Message>>>,
 ) -> io::Result<Message> {
     let per_pool_deadline = Instant::now() + DEADLINE;
     let deadline = QUERY_DEADLINE
@@ -453,7 +454,14 @@ pub(super) async fn exchange_with_preference(
         tokio::select! {
             result = tasks.join_next() => {
                 match result {
-                    Some(Ok(Ok(response))) => return Ok(response),
+                    Some(Ok(Ok(response))) => {
+                        // Only an in-budget UDP proof can keep the rest of its
+                        // own backup race. All other callers cancel as before.
+                        if let Some(remaining) = remaining {
+                            *remaining = tasks;
+                        }
+                        return Ok(response);
+                    }
                     Some(Ok(Err(error))) => {
                         if first_error.as_ref().is_none_or(|first| {
                             temporary_dns_error(first) && !temporary_dns_error(&error)

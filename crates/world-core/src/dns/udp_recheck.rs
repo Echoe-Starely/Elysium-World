@@ -7,6 +7,7 @@ use crate::{
     diagnostics::Counter,
     dns::{provider_hosts, recheck::address_proof},
 };
+use hickory_proto::op::ResponseCode;
 use serde::Serialize;
 use std::{
     cell::Cell,
@@ -18,6 +19,7 @@ use std::{
 };
 use tokio::{
     sync::{Mutex as AsyncMutex, Semaphore},
+    task::JoinSet,
     time::{Instant, timeout_at},
 };
 
@@ -25,6 +27,7 @@ const MAX_SLOTS: usize = 64;
 const MAX_STARTS_PER_SECOND: usize = 24;
 // Keep optional probes below the health breaker's minimum timeout sample.
 const MAX_WAIT: Duration = Duration::from_millis(220);
+const SIBLING_WAIT: Duration = Duration::from_millis(75);
 const PROOF_LIFE: Duration = Duration::from_secs(2);
 const BACKOFF: Duration = Duration::from_millis(750);
 static PENDING: Semaphore = Semaphore::const_new(8);
@@ -39,11 +42,122 @@ pub(crate) struct Counts {
     matched: Counter,
     cached: Counter,
     different: Counter,
+    filtered_match: Counter,
+    address_miss: Counter,
+    no_address: Counter,
+    nx_domain: Counter,
+    primary_filtered: Counter,
+    primary_empty: Counter,
+    primary_error: Counter,
+    sibling_wait: Counter,
+    sibling_matched: Counter,
+    sibling_invalid: Counter,
+    sibling_timeout: Counter,
     failed: Counter,
     busy: Counter,
     suppressed: Counter,
 }
 pub(crate) static COUNTS: LazyLock<Counts> = LazyLock::new(Default::default);
+
+// Local to a single same-family recheck. Neither the discarded primary nor
+// other addresses from the pool can become ordinary DNS or dial results.
+pub(super) struct Evidence {
+    pub(super) remaining: JoinSet<io::Result<Message>>,
+    pub(super) selection: Selection,
+}
+
+pub(super) struct Selection {
+    expected: IpAddr,
+    filtered_match: bool,
+}
+
+impl Selection {
+    pub(super) fn record(&mut self, primary: &io::Result<Message>) {
+        match primary {
+            Err(_) => COUNTS.primary_error.inc(),
+            Ok(reply) if super::addresses(reply).is_empty() => COUNTS.primary_empty.inc(),
+            Ok(reply) => {
+                COUNTS.primary_filtered.inc();
+                // Diagnostic only. An exact but filtered primary is never proof.
+                self.filtered_match = matches!(address_proof(reply, self.expected), Ok(Some(_)));
+            }
+        }
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Verdict {
+    Matched { ttl: Duration, sibling: bool },
+    Different(Miss),
+}
+
+#[derive(Debug, PartialEq)]
+enum Miss {
+    FilteredMatch,
+    AddressMiss,
+    NoAddress,
+    NxDomain,
+}
+
+impl Evidence {
+    fn new(expected: IpAddr) -> Self {
+        Self {
+            remaining: JoinSet::new(),
+            selection: Selection {
+                expected,
+                filtered_match: false,
+            },
+        }
+    }
+
+    async fn evaluate(mut self, reply: &Message, end: Instant) -> io::Result<Verdict> {
+        let ip = self.selection.expected;
+        if let Some(ttl) = address_proof(reply, ip)? {
+            return Ok(Verdict::Matched {
+                ttl,
+                sibling: false,
+            });
+        }
+        // address_proof validated the complete chain and record types.
+        let has_address = reply.answers().iter().any(|r| r.data().ip_addr().is_some());
+        let miss = if self.selection.filtered_match {
+            Miss::FilteredMatch
+        } else if reply.response_code() == ResponseCode::NXDomain {
+            Miss::NxDomain
+        } else if !has_address {
+            Miss::NoAddress
+        } else {
+            Miss::AddressMiss
+        };
+        // An explicit negative, empty, unsafe or malformed first reply cannot
+        // be overridden. Only a valid, different public RRset allows a wait.
+        if self.remaining.is_empty()
+            || reply.response_code() != ResponseCode::NoError
+            || !has_address
+        {
+            return Ok(Verdict::Different(miss));
+        }
+        let until = end.min(Instant::now() + SIBLING_WAIT);
+        COUNTS.sibling_wait.inc();
+        loop {
+            let result = timeout_at(until, self.remaining.join_next()).await;
+            if Instant::now() >= until || result.is_err() {
+                COUNTS.sibling_timeout.inc();
+                break;
+            }
+            match result {
+                Ok(Some(Ok(Ok(other)))) => match address_proof(&other, ip) {
+                    Ok(Some(ttl)) => return Ok(Verdict::Matched { ttl, sibling: true }),
+                    Ok(None) => {}
+                    Err(_) => COUNTS.sibling_invalid.inc(),
+                },
+                Ok(Some(_)) => COUNTS.sibling_invalid.inc(),
+                _ => break,
+            }
+        }
+        Ok(Verdict::Different(miss))
+    }
+}
 
 // Only the wanted family can arm a recheck. The other family still participates
 // in the ordinary DNS validation, including negative and unsafe-answer checks.
@@ -203,28 +317,53 @@ impl Policy {
         trusted(&self.main) && (self.fallback.is_empty() || self.can_use_backup())
     }
 
-    async fn prove(&self, name: &str, ip: IpAddr, mut plan: Plan) -> io::Result<Option<Duration>> {
+    pub(super) async fn ask_backup(
+        &self,
+        q: &Message,
+        remaining: Option<&mut JoinSet<io::Result<Message>>>,
+    ) -> io::Result<Message> {
+        crate::dns::upstream::exchange_with_preference(
+            &self.fallback,
+            Some(&self.http),
+            q.clone(),
+            self.fallback_through_proxy,
+            None,
+            remaining,
+        )
+        .await
+    }
+
+    async fn prove(
+        &self,
+        name: &str,
+        ip: IpAddr,
+        mut plan: Plan,
+        end: Instant,
+    ) -> io::Result<Verdict> {
         let q = question(name, family(ip))?;
+        let mut evidence = Evidence::new(ip);
         if matches!(plan, Plan::Refresh) {
             COUNTS.refresh.inc();
-            let reply = self.lookup_remote(Purpose::Client, name, &q).await?;
-            if let Some(ttl) = address_proof(&reply, ip)? {
-                return Ok(Some(ttl));
-            }
+            let reply = self
+                .lookup_remote(Purpose::Client, name, &q, Some(&mut evidence))
+                .await?;
             plan = PRIMARY_PREFERENCE.with(|t| t.plan.take());
+            if matches!(plan, Plan::None) {
+                return evidence.evaluate(&reply, end).await;
+            }
+            // Trace::missing has already validated this primary as a miss.
         }
         let Plan::Fallback(ready) = plan else {
-            return Ok(None);
+            return Err(io::ErrorKind::InvalidInput.into());
         };
         COUNTS.fallback.inc();
         let reply = if let Some(result) = ready {
             COUNTS.ready.inc();
             (*result)?
         } else {
-            self.ask(&self.fallback, &q, self.fallback_through_proxy)
-                .await?
+            self.ask_backup(&q, Some(&mut evidence.remaining)).await?
         };
-        address_proof(&reply, ip)
+        evidence.evaluate(&reply, end).await
     }
 
     pub(super) async fn confirm_udp(
@@ -285,12 +424,12 @@ impl Policy {
             return false;
         }
         COUNTS.started.inc();
-        let work = QUERY_DEADLINE.scope(end, self.prove(name, ip, plan));
+        let work = QUERY_DEADLINE.scope(end, self.prove(name, ip, plan, end));
         let result = timeout_at(end, work).await;
         state.matched = false;
         state.expires = Some(Instant::now() + BACKOFF);
         match result {
-            Ok(Ok(Some(ttl))) if Instant::now() < end => {
+            Ok(Ok(Verdict::Matched { ttl, sibling })) if Instant::now() < end => {
                 state.matched = true;
                 // A speculative backup may already have waited for the primary.
                 let issued = if ready {
@@ -299,10 +438,19 @@ impl Policy {
                     start
                 };
                 state.expires = Some(issued + ttl.min(PROOF_LIFE));
+                if sibling {
+                    COUNTS.sibling_matched.inc();
+                }
                 COUNTS.matched.inc();
                 true
             }
-            Ok(Ok(None)) => {
+            Ok(Ok(Verdict::Different(miss))) => {
+                match miss {
+                    Miss::FilteredMatch => COUNTS.filtered_match.inc(),
+                    Miss::AddressMiss => COUNTS.address_miss.inc(),
+                    Miss::NoAddress => COUNTS.no_address.inc(),
+                    Miss::NxDomain => COUNTS.nx_domain.inc(),
+                }
                 COUNTS.different.inc();
                 false
             }
@@ -317,6 +465,117 @@ impl Policy {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hickory_proto::{
+        op::MessageType,
+        rr::{RData, Record, rdata::A},
+    };
+
+    const OLD: [u8; 4] = [93, 184, 216, 34];
+    const WANT: [u8; 4] = [93, 184, 216, 35];
+
+    fn answer(ips: &[[u8; 4]]) -> Message {
+        let mut reply = question("media.test", RecordType::A).unwrap();
+        reply.set_message_type(MessageType::Response);
+        let owner = reply.query().unwrap().name().clone();
+        for ip in ips {
+            reply.add_answer(Record::from_rdata(
+                owner.clone(),
+                1,
+                RData::A(A((*ip).into())),
+            ));
+        }
+        reply
+    }
+
+    fn race(ips: &[[u8; 4]], delay_ms: u64) -> Evidence {
+        let mut evidence = Evidence::new(WANT.into());
+        let reply = answer(ips);
+        evidence.remaining.spawn(async move {
+            tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+            Ok(reply)
+        });
+        evidence
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_filtered_hit_only_explains_the_miss_and_never_authorizes_it() {
+        for (primary, reason) in [(WANT, Miss::FilteredMatch), (OLD, Miss::AddressMiss)] {
+            let mut e = Evidence::new(WANT.into());
+            e.selection.record(&Ok(answer(&[primary])));
+            let verdict = e
+                .evaluate(&answer(&[OLD]), Instant::now() + MAX_WAIT)
+                .await
+                .unwrap();
+            assert_eq!(verdict, Verdict::Different(reason));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn explicit_negatives_and_bad_rrsets_cannot_be_overridden() {
+        let start = Instant::now();
+        for (code, reason) in [
+            (ResponseCode::NoError, Miss::NoAddress),
+            (ResponseCode::NXDomain, Miss::NxDomain),
+        ] {
+            let mut negative = answer(&[]);
+            negative.set_response_code(code);
+            let v = race(&[WANT], 20)
+                .evaluate(&negative, start + MAX_WAIT)
+                .await
+                .unwrap();
+            assert_eq!(v, Verdict::Different(reason));
+        }
+        let unsafe_set = answer(&[WANT, [10, 0, 0, 1]]);
+        assert!(
+            race(&[WANT], 20)
+                .evaluate(&unsafe_set, start + MAX_WAIT)
+                .await
+                .is_err()
+        );
+        let ok = race(&[OLD], 20)
+            .evaluate(&answer(&[WANT]), start + MAX_WAIT)
+            .await
+            .unwrap();
+        assert_eq!(
+            ok,
+            Verdict::Matched {
+                ttl: Duration::from_secs(1),
+                sibling: false
+            }
+        );
+        assert_eq!(Instant::now(), start);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn same_pool_proof_requires_one_complete_safe_reply_before_both_deadlines() {
+        for (addresses, delay, budget, matched) in [
+            (vec![OLD, WANT], 45, 220, true),
+            (vec![OLD], 20, 220, false),
+            (vec![WANT, [10, 0, 0, 1]], 20, 220, false),
+            (vec![WANT, [192, 0, 2, 1]], 20, 220, false),
+            (vec![WANT], 100, 220, false),
+            (vec![WANT], 40, 10, false),
+        ] {
+            let start = Instant::now();
+            let budget = Duration::from_millis(budget);
+            let v = race(&addresses, delay)
+                .evaluate(&answer(&[OLD]), start + budget)
+                .await
+                .unwrap();
+            if matched {
+                assert_eq!(
+                    v,
+                    Verdict::Matched {
+                        ttl: Duration::from_secs(1),
+                        sibling: true
+                    }
+                );
+            } else {
+                assert_eq!(v, Verdict::Different(Miss::AddressMiss));
+            }
+            assert!(start.elapsed() <= SIBLING_WAIT.min(budget) + Duration::from_millis(1));
+        }
+    }
 
     #[test]
     fn bounded_slots_never_evict_an_active_probe_or_share_across_profiles() {
