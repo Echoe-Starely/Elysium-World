@@ -1,7 +1,7 @@
 //! Read only the first ClientHello from a bounded copy of the TCP prefix.
 //! The visible SNI may be an ECH outer name or an arbitrary client claim.
 //! Callers must independently tie the candidate to the original destination.
-use rustls::server::Acceptor;
+use rustls::server::{Acceptor, ClientHello};
 
 #[cfg(test)]
 mod tests;
@@ -17,6 +17,12 @@ pub(crate) enum Inspection {
 }
 
 pub(crate) fn inspect(bytes: &[u8]) -> Inspection {
+    inspect_with(bytes, |_| {})
+}
+
+// Observe the complete, parsed hello independently of whether it carries a
+// usable server name. The observer cannot change the routing candidate.
+pub(crate) fn inspect_with(bytes: &[u8], observe: impl FnOnce(&ClientHello<'_>)) -> Inspection {
     // Check framing before allocating a parser. A slow sender may split the
     // handshake header itself, or send one TLS record in many TCP segments.
     let mut prefix = [0; 6]; // handshake type, u24 body length, legacy_version
@@ -59,13 +65,13 @@ pub(crate) fn inspect(bytes: &[u8]) -> Inspection {
             return Inspection::Unavailable;
         }
         if total == plain {
-            return parse(&bytes[..offset]);
+            return parse(&bytes[..offset], observe);
         }
     }
     Inspection::Unavailable
 }
 
-fn parse(mut input: &[u8]) -> Inspection {
+fn parse(mut input: &[u8], observe: impl FnOnce(&ClientHello<'_>)) -> Inspection {
     // Acceptor checks the entire extension block, including repeated SNI.
     // It never gets a socket, a certificate, or a way to write an alert.
     let mut acceptor = Acceptor::default();
@@ -77,6 +83,7 @@ fn parse(mut input: &[u8]) -> Inspection {
             Ok(None) => continue,
             Ok(Some(accepted)) => {
                 let hello = accepted.client_hello();
+                observe(&hello);
                 let Some(host) = hello.server_name() else {
                     return Inspection::Unavailable;
                 };

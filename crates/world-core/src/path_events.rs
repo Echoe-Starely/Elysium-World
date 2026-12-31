@@ -13,7 +13,7 @@ use std::{
 
 static NODE_KEY: LazyLock<RandomState> = LazyLock::new(RandomState::new);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct NodeId(u64);
 
 impl Serialize for NodeId {
@@ -26,7 +26,7 @@ pub(crate) fn node_id(profile: &str, fingerprint: &[u8; 32], name: &str) -> Node
     NodeId(NODE_KEY.hash_one((profile, fingerprint, name)))
 }
 
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, PartialEq, Eq, Hash)]
 pub(crate) struct Path {
     kind: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -38,6 +38,24 @@ pub(crate) struct Path {
 }
 
 impl Path {
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn test_proxy(name: &str, landing: Option<&str>) -> Self {
+        let id = |name| node_id("test", &[0; 32], name);
+        Self {
+            kind: if landing.is_some() { "chain" } else { "single" },
+            front: Some(id(name)),
+            landing: landing.map(id),
+            udp_disabled: None,
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn can_measure_quic(&self) -> bool {
+        self.udp_disabled.is_none()
+            && self.front.is_some()
+            && (self.kind == "single" || (self.kind == "chain" && self.landing.is_some()))
+    }
+
     pub fn from_route(route: Option<&Route>) -> Self {
         let kind = match route {
             None => "unselected",

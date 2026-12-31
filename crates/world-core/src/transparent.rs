@@ -7,6 +7,8 @@ use crate::socks::Target;
 #[cfg(target_os = "linux")]
 mod packet;
 #[cfg(target_os = "linux")]
+pub(crate) mod proxy_quic;
+#[cfg(target_os = "linux")]
 mod udp;
 #[cfg(target_os = "linux")]
 pub(crate) use packet::Ingress as UdpIngress;

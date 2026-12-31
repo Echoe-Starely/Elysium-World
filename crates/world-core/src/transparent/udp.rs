@@ -19,6 +19,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
 mod initial;
+use super::proxy_quic;
 
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const RECEIVE_RETRY_DELAY: Duration = Duration::from_millis(25);
@@ -205,6 +206,7 @@ enum RoutePlan {
 
 struct FirstDatagram {
     packet: Queued,
+    measuring: bool,
     identity: Option<Arc<initial::Identity>>,
     fragments: Vec<Queued>,
     sent: oneshot::Sender<Instant>,
@@ -380,13 +382,13 @@ impl ErrorRate {
     }
 }
 
-fn reject_initial(peers: Endpoints, packet: &[u8], errors: &Mutex<ErrorRate>) {
-    if quic_initial(peers.destination.port(), packet)
+fn reject_initial(peers: Endpoints, packet: &[u8], errors: &Mutex<ErrorRate>) -> bool {
+    quic_initial(peers.destination.port(), packet)
         && errors.lock().expect("UDP error limiter").allow()
-        && let Ok(quote) = peers.unreachable_quote(packet)
-    {
-        let _ = peers.unreachable(&quote);
-    }
+        && peers
+            .unreachable_quote(packet)
+            .and_then(|quote| peers.unreachable(&quote))
+            .is_ok()
 }
 
 fn reject(
@@ -478,6 +480,36 @@ async fn recover(
             Err((label, failure))
         }
     }
+}
+
+// Called only for a selected UDP-capable proxy. A fragmented ClientHello may
+// already have been queued during policy resolution. Preserve every datagram
+// even when inspection fails or the bounded wait expires.
+async fn http3_identity(
+    first: &[u8],
+    packets: &mut mpsc::Receiver<Queued>,
+    fragments: &mut Vec<Queued>,
+    recovered: Option<&Arc<initial::Identity>>,
+) -> Option<Arc<initial::Identity>> {
+    let id = match recovered {
+        Some(id) => id.clone(),
+        None => Arc::new(initial::Identity::parse(first)?),
+    };
+    let mut hello = initial::Initial::default();
+    let mut result = hello.inspect(first);
+    let mut index = 0;
+    while result == Inspection::NeedMore && index + 1 < MAX_INITIALS {
+        if index == fragments.len() {
+            fragments.push(packets.recv().await?);
+        }
+        let data = &fragments[index].bytes;
+        if !quic_initial(443, data) || !id.matches(data) {
+            return None;
+        }
+        result = hello.inspect(data);
+        index += 1;
+    }
+    hello.http3().then_some(id)
 }
 
 struct NewFlow {
@@ -610,6 +642,39 @@ impl NewFlow {
         if identity.is_some() {
             UDP_COUNTS.admitted.inc();
         }
+        let event_path = self.snapshot.diagnostic_path(&route, &chain);
+        let mut trial = None;
+        if matches!(route, Route::Proxy { udp: true, .. })
+            && event_path.can_measure_quic()
+            && quic_initial(self.peers.destination.port(), &first.bytes)
+            && let Snapshot::Managed { profile, .. } = self.snapshot.as_ref()
+            && let Ok(Some(id)) = timeout(
+                Duration::from_millis(8),
+                http3_identity(
+                    &first.bytes,
+                    &mut packets,
+                    &mut fragments,
+                    identity.as_ref(),
+                ),
+            )
+            .await
+        {
+            if *self.changes.borrow() != self.generation || self.approved.has_changed().is_err() {
+                return;
+            }
+            let probe = profile
+                .proxy_quic
+                .begin(event_path, &self.policy_target, id.attempt());
+            // Only the client can retry over TCP. Never send proxy traffic
+            // directly, replay early data or count a hint as a policy reject.
+            // If the existing ICMP limiter or socket refuses, forward normally.
+            if probe.fallback && reject_initial(self.peers, &first.bytes, &self.errors) {
+                probe.fell_back();
+                return;
+            }
+            trial = Some(probe);
+            identity = Some(id);
+        }
         for packet in &mut fragments {
             packet.lookup_budget.take();
         }
@@ -618,7 +683,6 @@ impl NewFlow {
         } else {
             None
         };
-        let event_path = self.snapshot.diagnostic_path(&route, &chain);
         drop(self.snapshot);
         let tracked = runtime.connections.start(
             "udp",
@@ -630,6 +694,7 @@ impl NewFlow {
         let connection_id = tracked.id();
         let session = Session {
             identity,
+            trial,
             event_path,
             connection_id,
             peers: self.peers,
@@ -657,6 +722,7 @@ impl NewFlow {
 }
 struct Session {
     identity: Option<Arc<initial::Identity>>,
+    trial: Option<proxy_quic::Trial>,
     event_path: crate::path_events::Path,
     connection_id: u64,
     peers: Endpoints,
@@ -709,7 +775,8 @@ impl Session {
             packets,
             FirstDatagram {
                 packet: first,
-                identity: self.identity,
+                measuring: self.trial.is_some(),
+                identity: self.identity.clone(),
                 fragments,
                 sent,
                 answered,
@@ -750,7 +817,14 @@ impl Session {
                         return;
                     }
                 }
-                Ok(()) = &mut first_reply, if waiting => waiting = false,
+                Ok(()) = &mut first_reply, if waiting => {
+                    waiting = false;
+                    if let Some(trial) = self.trial.take()
+                        && self.identity.as_ref().is_some_and(|id| id.answered())
+                    {
+                        trial.replied();
+                    }
+                },
                 Ok(when) = &mut first_sent, if waiting && !sent => {
                     // A healthy front may need several RTTs to establish the SOCKS
                     // control and relay paths. Only silence after transmission is loss.
@@ -775,6 +849,16 @@ impl Session {
                     break waiting && result.is_err();
                 }
                 _ = sleep_until(deadline), if waiting && sent => {
+                    if let Some(trial) = self.trial.take() {
+                        // transfer() may have received a response in this same
+                        // poll, even if writing back to the LAN is still pending.
+                        if self.identity.as_ref().is_some_and(|id| id.answered()) {
+                            trial.replied();
+                            waiting = false;
+                            continue;
+                        }
+                        trial.timed_out();
+                    }
                     Source::TransparentUdp.failure("udp-first-reply", io::ErrorKind::TimedOut);
                     crate::path_events::udp("udp-first-reply", &io::ErrorKind::TimedOut.into(), &self.event_path, Some(self.connection_id));
                     crate::log_timeout("udp",self.peers.client.ip(),&self.target);
@@ -806,6 +890,7 @@ async fn transfer(
 ) -> io::Result<()> {
     let FirstDatagram {
         packet,
+        measuring,
         identity,
         fragments,
         sent,
@@ -823,9 +908,19 @@ async fn transfer(
     .await??;
     crate::timing::stage("udp-first-reply");
     let sent_at = Instant::now();
-    let _ = sent.send(sent_at);
+    // For measured, fragmented H3 start the reply clock only after the
+    // complete client flight has been written. Keep direct timing unchanged.
+    let deferred = if measuring && !fragments.is_empty() {
+        Some(sent)
+    } else {
+        let _ = sent.send(sent_at);
+        None
+    };
     for fragment in fragments {
         timeout(budget, flow.send(&fragment.bytes)).await??;
+    }
+    if let Some(sent) = deferred {
+        let _ = sent.send(Instant::now());
     }
     let mut got_reply = Some(answered);
     if let Some((candidates, window)) = candidates.zip(retry_initial) {

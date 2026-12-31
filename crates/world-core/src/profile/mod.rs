@@ -173,6 +173,8 @@ pub(crate) struct Profile {
     standby: RwLock<StandbySetting>,
     #[cfg(target_os = "linux")]
     pub(crate) udp_rejections: Arc<crate::udp_route::RejectCache>,
+    #[cfg(target_os = "linux")]
+    pub(crate) proxy_quic: Arc<crate::transparent::proxy_quic::Detector>,
 }
 
 struct StandbySetting {
@@ -947,6 +949,8 @@ impl Profile {
             }),
             #[cfg(target_os = "linux")]
             udp_rejections: Arc::default(),
+            #[cfg(target_os = "linux")]
+            proxy_quic: Arc::default(),
             graph,
             selections,
             routes,

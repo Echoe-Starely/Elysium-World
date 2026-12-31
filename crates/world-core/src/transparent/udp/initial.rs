@@ -1,6 +1,6 @@
 //! Inspect only the public QUIC Initial handshake. Use rustls for the
 //! standard v1/v2 Initial packet format and the existing TLS ClientHello
-//! parser for SNI. No handshake/application keys or network I/O here.
+//! parser for SNI and offered ALPN. No handshake/application keys or network I/O here.
 use super::{initial_header, quic_initial, quic_varint};
 use crate::hello::{self, Inspection};
 use rustls::{Side, crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256, quic::Version};
@@ -55,6 +55,17 @@ impl Identity {
         })
     }
 
+    // Retransmissions of the original Initial belong to the same attempt,
+    // including those sent after the server supplied a new destination CID.
+    pub(super) fn attempt(&self) -> &[u8] {
+        &self.original
+    }
+
+    // This is evidence of a response on the return path, not handshake success.
+    pub(super) fn answered(&self) -> bool {
+        self.server.get().is_some() || self.retry.get().is_some()
+    }
+
     pub(super) fn matches(&self, data: &[u8]) -> bool {
         let Some((dst, src)) = ids(data) else {
             return false;
@@ -96,11 +107,17 @@ pub(super) struct Initial {
     crypto: Vec<u8>,
     present: Vec<bool>,
     contiguous: usize,
+    http3: bool,
 }
 
 impl Initial {
     pub(super) fn inspect(&mut self, data: &[u8]) -> Inspection {
+        self.http3 = false;
         self.read(data).unwrap_or(Inspection::Unavailable)
+    }
+
+    pub(super) fn http3(&self) -> bool {
+        self.http3
     }
 
     fn read(&mut self, data: &[u8]) -> Option<Inspection> {
@@ -221,7 +238,13 @@ impl Initial {
         record.extend_from_slice(&[22, 3, 3]);
         record.extend_from_slice(&(total as u16).to_be_bytes());
         record.extend_from_slice(bytes);
-        Some(hello::inspect(&record))
+        Some(hello::inspect_with(&record, |hello| {
+            // Only the exact, exclusive HTTP/3 offer qualifies. A QUIC header,
+            // SNI or the proxy transport's own ALPN cannot make this decision.
+            self.http3 = hello.alpn().is_some_and(|mut protocols| {
+                protocols.next() == Some(b"h3".as_slice()) && protocols.next().is_none()
+            });
+        }))
     }
 }
 

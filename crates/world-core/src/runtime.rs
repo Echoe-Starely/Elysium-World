@@ -822,11 +822,20 @@ impl Runtime {
                     .await??;
                     Ok(json!({"delay":delay}))
                 }
-                _ => Ok(
-                    json!({"active":id,"generation":generation,"profiles":manager.settings.profiles.keys().collect::<Vec<_>>(),"groups":profile.groups(),"groupTypes":profile.group_types(),"selections":profile.selections(),"mode":mode,"nodes":profile.nodes(),"rules":profile.rules(),"rulesTotal":profile.rule_count(),
+                _ => {
+                    let diagnostics = crate::diagnostics::status(
+                        profile.standby().as_deref(), &self.flow_capacity, profile.dns().as_deref(),
+                    );
+                    #[cfg(target_os = "linux")]
+                    let diagnostics = {
+                        let mut result = diagnostics;
+                        result["proxyQuic"] = profile.proxy_quic.status();
+                        result
+                    };
+                    Ok(json!({"active":id,"generation":generation,"profiles":manager.settings.profiles.keys().collect::<Vec<_>>(),"groups":profile.groups(),"groupTypes":profile.group_types(),"selections":profile.selections(),"mode":mode,"nodes":profile.nodes(),"rules":profile.rules(),"rulesTotal":profile.rule_count(),
                         "diagnosticNodeIds":profile.diagnostic_node_ids(id), "globalModeIssue":global_mode_issue.map(|issue| issue.code()),
-                        "diagnostics":crate::diagnostics::status(profile.standby().as_deref(), &self.flow_capacity, profile.dns().as_deref())}),
-                ),
+                        "diagnostics":diagnostics}))
+                }
             };
         }
         let mut saved = manager.saved.lock().await;

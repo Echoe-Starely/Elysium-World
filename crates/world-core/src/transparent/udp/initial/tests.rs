@@ -18,13 +18,21 @@ fn client_only_adopts_server_ids_from_its_own_version_and_return_path() {
             let mut data = header(v, initial, b"original", client);
             data.resize(1200, 0);
             let id = Identity::parse(&data).unwrap();
+            assert_eq!(id.attempt(), b"original");
+            assert!(!id.answered());
             let next = header(v, initial, b"new", client);
             assert!(id.matches(&data));
             assert!(!id.matches(&next));
             id.observe_reply(&header(v, initial, b"other", b"new"));
             id.observe_reply(&header(v ^ 1, initial, client, b"new"));
+            id.observe_reply(&header(v, 0xe0, client, b"new"));
+            id.observe_reply(&header(v, initial & !0x80, client, b"new"));
+            id.observe_reply(&data[..6]);
+            assert!(!id.answered());
             assert!(!id.matches(&next));
             id.observe_reply(&header(v, retry, client, b"retry-id"));
+            assert!(id.answered());
+            assert_eq!(id.attempt(), b"original");
             assert!(id.matches(&header(v, initial, b"retry-id", client)));
             assert!(!id.matches(&next));
             id.observe_reply(&header(v, initial & !0x40, client, b"new"));
@@ -35,20 +43,31 @@ fn client_only_adopts_server_ids_from_its_own_version_and_return_path() {
             assert!(!id.matches(&header(v, initial, b"new", b"another")));
             assert!(!id.matches(&header(v ^ 1, initial, b"new", client)));
             assert!(id.matches(&next));
+
+            let without_retry = Identity::parse(&data).unwrap();
+            without_retry.observe_reply(&header(v, initial, client, b"server"));
+            assert!(without_retry.answered());
+            assert_eq!(without_retry.attempt(), b"original");
         }
     }
 }
 
 fn hello_bytes() -> Vec<u8> {
-    let config =
+    client_hello(Version::V1, &[], true)
+}
+
+fn client_hello(version: Version, protocols: &[&[u8]], sni: bool) -> Vec<u8> {
+    let mut config =
         ClientConfig::builder_with_provider(rustls::crypto::ring::default_provider().into())
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
             .with_root_certificates(RootCertStore::empty())
             .with_no_client_auth();
+    config.alpn_protocols = protocols.iter().map(|protocol| protocol.to_vec()).collect();
+    config.enable_sni = sni;
     let mut session = ClientConnection::new(
         config.into(),
-        Version::V1,
+        version,
         "Video.Example.org".try_into().unwrap(),
         vec![1, 1, 10],
     )
@@ -105,6 +124,70 @@ fn initial_packet(version: Version, number: u8, mut payload: Vec<u8>) -> Vec<u8>
     data.extend(payload);
     data.extend(tag.as_ref());
     data
+}
+
+#[test]
+fn only_an_exclusive_h3_offer_qualifies_independently_of_sni() {
+    let offers: &[(&[&[u8]], bool)] = &[
+        (&[b"h3"], true),
+        (&[], false),
+        (&[b"h2"], false),
+        (&[b"doq"], false),
+        (&[b"h3-29"], false),
+        (&[b"H3"], false),
+        (&[b"h3", b"doq"], false),
+        (&[b"doq", b"h3"], false),
+        (&[b"h3", b"h3"], false),
+    ];
+    for version in [Version::V1, Version::V2] {
+        for &(protocols, expected) in offers {
+            for sni in [true, false] {
+                let hello = client_hello(version, protocols, sni);
+                let packet = initial_packet(version, 0, fragment(0, &hello));
+                let mut observer = Initial::default();
+                let name = if sni {
+                    Inspection::Name("video.example.org".into())
+                } else {
+                    Inspection::Unavailable
+                };
+                assert_eq!(observer.inspect(&packet), name);
+                assert_eq!(observer.http3(), expected, "ALPN {protocols:?}, SNI {sni}");
+            }
+        }
+    }
+}
+
+#[test]
+fn h3_requires_a_complete_valid_hello_and_does_not_survive_a_parse_error() {
+    for version in [Version::V1, Version::V2] {
+        let hello = client_hello(version, &[b"h3"], true);
+        let first = initial_packet(version, 0, fragment(0, &hello[..60]));
+        let last = initial_packet(version, 1, fragment(60, &hello[60..]));
+        let mut observer = Initial::default();
+        assert!(!observer.http3());
+        assert_eq!(observer.inspect(&first), Inspection::NeedMore);
+        assert!(!observer.http3());
+        let expected = Inspection::Name("video.example.org".into());
+        assert_eq!(observer.inspect(&last), expected);
+        assert!(observer.http3());
+        assert_eq!(observer.inspect(&last[..1199]), Inspection::Unavailable);
+        assert!(!observer.http3());
+
+        let mut coalesced = [first, last].concat();
+        let mut combined = Initial::default();
+        assert_eq!(combined.inspect(&coalesced), expected);
+        assert!(combined.http3());
+        coalesced[700] ^= 1;
+        assert_eq!(combined.inspect(&coalesced), Inspection::Unavailable);
+        assert!(!combined.http3());
+
+        let mut malformed = hello;
+        malformed[4] = 0;
+        let packet = initial_packet(version, 2, fragment(0, &malformed));
+        let mut invalid = Initial::default();
+        assert_eq!(invalid.inspect(&packet), Inspection::Unavailable);
+        assert!(!invalid.http3());
+    }
 }
 
 #[test]

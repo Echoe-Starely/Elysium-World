@@ -22,7 +22,7 @@ impl Reply {
         let mut frame = serde_json::to_vec(&self)?;
         // Drop optional status fields newest first to keep previously readable replies.
         for name in [
-            "dnsUpstreams", "dnsVerification",
+            "proxyQuic", "dnsUpstreams", "dnsVerification",
             "udpPolicyRejections", "udpDomainRecovery", "udpIngress", "domainRecovery",
             "flowCapacity", "admissionDenials",
         ] {
