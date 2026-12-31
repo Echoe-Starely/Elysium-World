@@ -1,4 +1,4 @@
-//! Bounded last resort for transparent TCP. A ClientHello can suggest a name,
+//! Bounded last resort for transparent TCP and UDP. A ClientHello can suggest a name,
 //! but never authorizes a new destination or a new synthetic address.
 use crate::diagnostics::Counter;
 use crate::hello::{self, Inspection};
@@ -31,6 +31,28 @@ pub(crate) struct Counts {
     attribution_changed: Counter,
 }
 pub(crate) static COUNTS: LazyLock<Counts> = LazyLock::new(Default::default);
+
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UdpCounts {
+    pub(crate) attempted: Counter,
+    pub(crate) busy: Counter,
+    pub(crate) unavailable: Counter,
+    pub(crate) timeout: Counter,
+    pub(crate) lookup_failed: Counter,
+    pub(crate) mismatch: Counter,
+    pub(crate) attribution_changed: Counter,
+    pub(crate) verified: Counter,
+    pub(crate) admitted: Counter,
+}
+pub(crate) static UDP_COUNTS: LazyLock<UdpCounts> = LazyLock::new(Default::default);
+
+pub(crate) enum VerificationError {
+    Unavailable,
+    LookupFailed,
+    Mismatch,
+    AttributionChanged,
+}
 
 async fn peek(client: &TcpStream) -> Option<String> {
     // MSG_PEEK leaves every byte (including any following records) in the
@@ -122,31 +144,59 @@ pub(super) async fn verified_name(
     deadline: Instant,
 ) -> Option<Target> {
     let ip = target.ip()?;
-    let policy = snapshot.dns()?;
+    snapshot.dns()?;
     if !dns::provider_hosts::public_address(ip) {
         return None;
     }
     let name = candidate(client, deadline).await?;
+    match verify(snapshot, peer, target, &name, deadline).await {
+        Ok(verified) => {
+            COUNTS.real_verified.inc();
+            Some(verified)
+        }
+        Err(reason) => {
+            match reason {
+                VerificationError::Unavailable => COUNTS.unavailable.inc(),
+                VerificationError::LookupFailed => COUNTS.lookup_failed.inc(),
+                VerificationError::Mismatch => COUNTS.real_mismatch.inc(),
+                VerificationError::AttributionChanged => COUNTS.attribution_changed.inc(),
+            }
+            None
+        }
+    }
+}
+
+/// A verified name may select a policy for this flow, never the dial address.
+pub(crate) async fn verify(
+    snapshot: &Snapshot,
+    peer: IpAddr,
+    target: &Target,
+    name: &str,
+    deadline: Instant,
+) -> Result<Target, VerificationError> {
+    use VerificationError::*;
+    let ip = target.ip().ok_or(Unavailable)?;
+    let policy = snapshot.dns().ok_or(Unavailable)?;
     // An operator-defined hosts alias may be in a dnsmasq-only zone.
-    if !hello::routable_name(policy.canonical_host(&name))
+    if !dns::provider_hosts::public_address(ip)
+        || !hello::routable_name(name)
+        || !hello::routable_name(policy.canonical_host(name))
         || dns::provider_hosts::check_public_peers(&[ip]).is_err()
     {
-        COUNTS.unavailable.inc();
-        return None;
+        return Err(Unavailable);
     }
-    let verified = Target::new(&name, target.port()).ok()?;
+    let verified = Target::new(name, target.port()).map_err(|_| Unavailable)?;
     let now = Instant::now();
     let end = deadline.min(now + LOOKUP_BUDGET);
     let answers = dns::scope_chain(
         snapshot.proxy_chain(),
         dns::policy::with_dial_budget(
             end.saturating_duration_since(now),
-            policy.route_addresses(&name),
+            policy.route_addresses(name),
         ),
     );
     let Ok(Ok(answers)) = timeout_at(end, answers).await else {
-        COUNTS.lookup_failed.inc();
-        return None;
+        return Err(LookupFailed);
     };
     // route_addresses already checked every address against connected networks.
     if !answers.contains(&ip)
@@ -155,20 +205,15 @@ pub(super) async fn verified_name(
             .copied()
             .all(dns::provider_hosts::public_address)
     {
-        COUNTS.real_mismatch.inc();
-        return None;
+        return Err(Mismatch);
     }
 
     // A concurrent DNS reply may have established a different or ambiguous
     // binding while we waited. Do not cache a client's claim for future flows.
     match policy.real_candidates(peer, target.clone()) {
         Ok(dns::RealLookup::Target(current)) if current == *target || current == verified => {
-            COUNTS.real_verified.inc();
-            Some(verified)
+            Ok(verified)
         }
-        _ => {
-            COUNTS.attribution_changed.inc();
-            None
-        }
+        _ => Err(AttributionChanged),
     }
 }

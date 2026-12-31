@@ -36,7 +36,7 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 | 自定义配置 | 可以导入自己的 YAML，保留原有配置并在配置列表里切换。 |
 | 运行诊断 | 在路由器上处理 DNS、TCP 和 UDP 流量，通过控制面板、规则和日志查看线路选择。 |
 
-World 1.1.14 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
+World 1.1.15 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
 
 ## 第一次配置
 
@@ -72,9 +72,9 @@ World 1.1.14 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC�
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.14 需要 Elysium OS r1294 或更高版本。** 本次更新会重新加载转发核心，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
+**World 1.1.15 需要 Elysium OS r1294 或更高版本。** 本次更新会重新加载转发核心，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
 
-本版优化了多台设备同时建立 UDP 连接时的收包和转发。IPv4 和 IPv6 的透明入口各自申请更大的接收缓冲，按批读取已到达的数据报。实际容量取决于系统限制和进程权限。World 不改动系统全局缓冲设置。
+本版改进了 UDP 域名恢复。部分 HTTP/3 连接只有目标 IP 时，World 会尝试通过当前 DNS 核实握手中的域名，再按原有规则选择线路。原始目标地址不变。新增的[拒绝来源诊断](Documentation/UDP_REJECTIONS.md)可按设备地址、端口和恢复结果排查问题。
 
 打开 World 或按 F5 后，主页收到运行状态就会显示开关。控制面板和规则页会核对运行配置，暂时读不到数据时会重试，不再把读取失败显示为 0 条规则。切回订阅页会保留当前表单和草稿。主动刷新配置列表或重新选择配置时，页面会核对源文件。未保存的草稿只在当前页面中保留，请在按 F5 或安装更新前保存。
 

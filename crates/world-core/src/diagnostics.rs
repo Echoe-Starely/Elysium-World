@@ -1,9 +1,14 @@
-//! Process-local counters. Only fixed stage and ingress names leave this module.
+//! Process-local counters and bounded diagnostic groups for management status.
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
+
+#[cfg(any(target_os = "linux", test))]
+mod udp_rejections;
+#[cfg(target_os = "linux")]
+pub(crate) use udp_rejections::record_udp_rejection;
 
 #[derive(Default, Serialize)]
 #[serde(transparent)]
@@ -337,8 +342,14 @@ pub(crate) fn status(standby: Option<&crate::preconnect::Standby>, capacity: &cr
     }
     let admission: serde_json::Map<_, _> = SOURCES.iter().zip(ADMISSION.iter())
         .map(|(name, counts)| (name.to_string(), json!(counts))).collect();
+    #[cfg(any(target_os = "linux", test))]
+    let udp_policy_rejections = udp_rejections::snapshot();
+    #[cfg(not(any(target_os = "linux", test)))]
+    let udp_policy_rejections = Value::Null;
     json!({ "version": 1, "instance": instance(), "failures": failures, "policyRejects": policy_rejects, "policyRejectDetails": policy_reject_details, "admissionDenials": admission, "flowCapacity": capacity,
         "domainRecovery": &*crate::domain_recovery::COUNTS,
+        "udpDomainRecovery": &*crate::domain_recovery::UDP_COUNTS,
+        "udpPolicyRejections": udp_policy_rejections,
         "udpIngress": { "ipv4": udp_ingress(true), "ipv6": udp_ingress(false) },
         "preconnect": preconnect, "recentDials": crate::timing::recent_dials(),
         "recentDirectDials": crate::timing::recent_direct_dials(), "recentPathEvents": crate::path_events::recent() })

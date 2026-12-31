@@ -21,7 +21,10 @@ impl Reply {
     fn into_frame(mut self) -> io::Result<Vec<u8>> {
         let mut frame = serde_json::to_vec(&self)?;
         // Drop optional status fields newest first to keep previously readable replies.
-        for name in ["udpIngress", "domainRecovery", "flowCapacity", "admissionDenials"] {
+        for name in [
+            "udpPolicyRejections", "udpDomainRecovery", "udpIngress", "domainRecovery",
+            "flowCapacity", "admissionDenials",
+        ] {
             if frame.len() < MANAGEMENT_FRAME_LIMIT { break; }
             if let Self::Result(value) = &mut self
                 && let Some(fields) = value.get_mut("diagnostics").and_then(|v| v.as_object_mut())
@@ -66,6 +69,26 @@ mod frame_tests {
 
     fn status(rows: &Value, padding: usize) -> Value {
         json!({"nodes": "x".repeat(padding), "diagnostics": {"recentDials": [], "recentDirectDials": rows}})
+    }
+
+    #[test]
+    fn udp_rejection_groups_yield_to_recovery_then_ingress_at_the_frame_limit() {
+        let mut legacy = status(&json!(["new", "old"]), 0);
+        legacy["diagnostics"]["udpIngress"] = json!({"ipv4": {"received": 32}});
+        let mut recovery = legacy.clone();
+        recovery["diagnostics"]["udpDomainRecovery"] = json!({"verified": 2});
+        let mut current = recovery.clone();
+        current["diagnostics"]["udpPolicyRejections"] = json!({"groups": [{"count": 3}]});
+        let ordinary = Reply::Result(current.clone()).into_frame().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&ordinary).unwrap()["result"], current);
+        for mut expected in [recovery, legacy] {
+            let size = Reply::Result(expected.clone()).into_frame().unwrap().len();
+            expected["nodes"] = "p".repeat(MANAGEMENT_FRAME_LIMIT - size).into();
+            current["nodes"] = expected["nodes"].clone();
+            let frame = Reply::Result(current.clone()).into_frame().unwrap();
+            assert_eq!(frame.len(), MANAGEMENT_FRAME_LIMIT);
+            assert_eq!(serde_json::from_slice::<Value>(&frame).unwrap()["result"], expected);
+        }
     }
 
     #[test]

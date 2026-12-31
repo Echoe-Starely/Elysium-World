@@ -2,6 +2,8 @@ use super::packet::{Endpoints, Ingress};
 use crate::{
     diagnostics::{RejectReason, Source, UdpIngress},
     dns,
+    domain_recovery::{self, UDP_COUNTS, VerificationError},
+    hello::Inspection,
     profile::Route,
     runtime::{Runtime, Snapshot},
     socks::Target,
@@ -16,6 +18,8 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, oneshot, watch};
 use tokio::task::JoinSet;
 use tokio::time::{Instant, sleep_until, timeout};
 
+mod initial;
+
 const UDP_IDLE: Duration = Duration::from_secs(120);
 const RECEIVE_RETRY_DELAY: Duration = Duration::from_millis(25);
 const FLOW_QUEUE_CAPACITY: usize = 128;
@@ -28,6 +32,11 @@ const BATCH_BYTES: usize = 128 * 1024;
 // flows and for routes which can be selected from the domain alone.
 const MAX_POLICY_LOOKUPS: usize = 64;
 const LOOKUP_BUFFER_BYTES: usize = BUFFER_BYTES / 4;
+// Leave policy slots available for ordinary DNS-based routing.
+static RECOVERIES: Semaphore = Semaphore::const_new(16);
+const RECOVERY_LIMIT: Duration = Duration::from_millis(750);
+const FRAGMENT_WAIT: Duration = Duration::from_millis(50);
+const MAX_INITIALS: usize = 4;
 
 fn unselected_failure(stage: &'static str, error: &io::Error) {
     Source::TransparentUdp.failure(stage, error.kind());
@@ -181,15 +190,23 @@ struct PolicyPath {
     route: Route,
     addresses: Vec<IpAddr>,
     private_peer: Option<IpAddr>,
+    recovered: Option<Target>,
 }
 
 enum RoutePlan {
     Ready(Route, String, Vec<String>, RejectReason),
     Resolve(OwnedSemaphorePermit),
+    Recover(
+        OwnedSemaphorePermit,
+        tokio::sync::SemaphorePermit<'static>,
+        Arc<initial::Identity>,
+    ),
 }
 
 struct FirstDatagram {
     packet: Queued,
+    identity: Option<Arc<initial::Identity>>,
+    fragments: Vec<Queued>,
     sent: oneshot::Sender<Instant>,
     answered: oneshot::Sender<()>,
     retry_initial: Option<Duration>,
@@ -197,6 +214,7 @@ struct FirstDatagram {
 
 struct ActiveFlow {
     id: u64,
+    initial: Option<Arc<initial::Identity>>,
     packets: mpsc::Sender<Queued>,
     approved: watch::Sender<u64>,
     profile_id: String,
@@ -208,7 +226,23 @@ struct ActiveFlow {
 }
 
 impl ActiveFlow {
-    fn literal_identity_current(&self, runtime: &Runtime, peers: Endpoints) -> bool {
+    fn identity_current(&self, runtime: &Runtime, peers: Endpoints, data: &[u8]) -> bool {
+        if let Some(initial) = &self.initial {
+            // Reuse of this five-tuple for another QUIC connection must not
+            // inherit the SNI of the first connection, even during lookup.
+            if initial_header(data) && !initial.matches(data) {
+                return false;
+            }
+            if let Some(name) = self.path.get().and_then(|p| p.recovered.as_ref()) {
+                let policy = runtime.snapshot().dns();
+                return dns::real_target(
+                    policy.as_deref(),
+                    peers.client.ip(),
+                    self.policy_target.clone(),
+                )
+                .is_ok_and(|current| current == self.policy_target || current == *name);
+            }
+        }
         if self.address.is_none()
             || !self.path.get().is_some_and(|path| {
                 matches!(path.route, Route::DesktopFront) || path.private_peer.is_some()
@@ -253,7 +287,10 @@ impl ActiveFlow {
         }
         let client = peers.client.ip();
         let source = crate::profile::ProcessOrigin::transparent(client);
-        let route = if !self.shared_candidates.is_empty() {
+        let route = if let Some(name) = &path.recovered {
+            // A recovered name is never an authorization for desktop/private access.
+            Some(snapshot.policy_route(name, self.address, source))
+        } else if !self.shared_candidates.is_empty() {
             snapshot
                 .decide_or_resolve_shared(&self.shared_candidates, self.address, source)
                 .map(|(route, _, _, _)| ("", route))
@@ -283,7 +320,11 @@ impl ActiveFlow {
 }
 
 fn quic_initial(port: u16, packet: &[u8]) -> bool {
-    if port != 443 || packet.len() < 1200 || packet[0] & 0xc0 != 0xc0 {
+    port == 443 && packet.len() >= 1200 && packet[0] & 0x40 != 0 && initial_header(packet)
+}
+
+fn initial_header(packet: &[u8]) -> bool {
+    if packet.len() < 5 || packet[0] & 0x80 == 0 {
         return false;
     }
     let kind = (packet[0] >> 4) & 3;
@@ -348,6 +389,91 @@ fn reject_initial(peers: Endpoints, packet: &[u8], errors: &Mutex<ErrorRate>) {
     }
 }
 
+fn reject(
+    peers: Endpoints,
+    packet: &[u8],
+    errors: &Mutex<ErrorRate>,
+    reason: RejectReason,
+    recovery: &'static str,
+) {
+    crate::diagnostics::record_udp_rejection(
+        peers.client.ip(),
+        peers.destination,
+        reason,
+        quic_initial(peers.destination.port(), packet),
+        recovery,
+    );
+    reject_initial(peers, packet, errors);
+}
+
+// Read from the per-flow queue, never the listener. Keep the untouched
+// datagrams and their byte permits so the upstream sees the same flight.
+async fn initial_name(
+    first: &[u8],
+    packets: &mut mpsc::Receiver<Queued>,
+    fragments: &mut Vec<Queued>,
+) -> Option<String> {
+    let mut hello = initial::Initial::default();
+    let mut result = hello.inspect(first);
+    loop {
+        match result {
+            Inspection::Name(name) => return Some(name),
+            Inspection::NeedMore if fragments.len() + 1 < MAX_INITIALS => {
+                let packet = packets.recv().await?;
+                result = hello.inspect(&packet.bytes);
+                fragments.push(packet);
+            }
+            _ => return None,
+        }
+    }
+}
+
+async fn recover(
+    snapshot: &Snapshot,
+    peer: IpAddr,
+    target: &Target,
+    first: &[u8],
+    packets: &mut mpsc::Receiver<Queued>,
+    fragments: &mut Vec<Queued>,
+    limit: Duration,
+) -> Result<Target, &'static str> {
+    let deadline = Instant::now() + limit.min(RECOVERY_LIMIT);
+    let name = match timeout(
+        FRAGMENT_WAIT.min(limit),
+        initial_name(first, packets, fragments),
+    )
+    .await
+    {
+        Ok(Some(name)) => name,
+        Ok(None) => {
+            UDP_COUNTS.unavailable.inc();
+            return Err("unavailable");
+        }
+        Err(_) => {
+            UDP_COUNTS.timeout.inc();
+            return Err("timeout");
+        }
+    };
+    match domain_recovery::verify(snapshot, peer, target, &name, deadline).await {
+        Ok(verified) => Ok(verified),
+        Err(error) => {
+            let (counter, label) = match error {
+                VerificationError::Unavailable => (&UDP_COUNTS.unavailable, "unavailable"),
+                VerificationError::LookupFailed if Instant::now() >= deadline => {
+                    (&UDP_COUNTS.timeout, "timeout")
+                }
+                VerificationError::LookupFailed => (&UDP_COUNTS.lookup_failed, "lookup-failed"),
+                VerificationError::Mismatch => (&UDP_COUNTS.mismatch, "mismatch"),
+                VerificationError::AttributionChanged => {
+                    (&UDP_COUNTS.attribution_changed, "attribution-changed")
+                }
+            };
+            counter.inc();
+            Err(label)
+        }
+    }
+}
+
 struct NewFlow {
     snapshot: Arc<Snapshot>,
     peers: Endpoints,
@@ -366,14 +492,64 @@ impl NewFlow {
         mut self,
         runtime: &Runtime,
         mut first: Queued,
-        packets: mpsc::Receiver<Queued>,
+        mut packets: mpsc::Receiver<Queued>,
         plan: RoutePlan,
     ) {
         let origin = crate::profile::ProcessOrigin::transparent(self.peers.client.ip());
         let dns_policy = self.snapshot.dns();
+        let mut fragments = Vec::new();
+        let mut identity = None;
+        let mut recovery = "not-attempted";
         let (route, policy, chain, target, reject_reason) = match plan {
             RoutePlan::Ready(route, policy, chain, reason) => {
                 (route, policy, chain, self.target, reason)
+            }
+            RoutePlan::Recover(slot, recovery_slot, connection) => {
+                let result = tokio::select! {
+                    biased;
+                    _ = self.changes.wait_for(|epoch| *epoch != self.generation) => return,
+                    _ = self.approved.changed() => return,
+                    result = recover(
+                        &self.snapshot, self.peers.client.ip(), &self.target, &first.bytes,
+                        &mut packets, &mut fragments, runtime.budget.min(self.initial_budget),
+                    ) => result,
+                };
+                drop(slot);
+                drop(recovery_slot);
+                if *self.changes.borrow() != self.generation || self.approved.has_changed().is_err()
+                {
+                    return;
+                }
+                if !Arc::ptr_eq(&self.snapshot, &runtime.snapshot()) {
+                    return;
+                }
+                let verified = match result {
+                    Ok(name) => name,
+                    Err(label) => {
+                        reject(
+                            self.peers,
+                            &first.bytes,
+                            &self.errors,
+                            RejectReason::MissingDomain,
+                            label,
+                        );
+                        return;
+                    }
+                };
+                UDP_COUNTS.verified.inc();
+                identity = Some(connection);
+                recovery = "verified";
+                let (route, policy, chain, reason) =
+                    self.snapshot.decision(&verified, self.target.ip(), origin);
+                self.policy_target = verified;
+                let _ = self.path.set(PolicyPath {
+                    route: route.clone(),
+                    addresses: Vec::new(),
+                    private_peer: None,
+                    recovered: Some(self.policy_target.clone()),
+                });
+                // Only policy sees the name. The socket still dials the original IP.
+                (route.clone(), policy, chain, self.target, reason)
             }
             RoutePlan::Resolve(slot) => {
                 let decision = dns::scope(
@@ -398,6 +574,7 @@ impl NewFlow {
                             route: r.route.clone(),
                             addresses: r.addresses,
                             private_peer: None,
+                            recovered: None,
                         });
                         (r.route, r.policy, r.chain, r.pinned, r.reason)
                     }
@@ -412,10 +589,21 @@ impl NewFlow {
         first.lookup_budget.take();
         if matches!(route, Route::Reject) {
             if *self.changes.borrow() == self.generation {
-                Source::TransparentUdp.policy_reject(reject_reason);
-                reject_initial(self.peers, &first.bytes, &self.errors);
+                reject(
+                    self.peers,
+                    &first.bytes,
+                    &self.errors,
+                    reject_reason,
+                    recovery,
+                );
             }
             return;
+        }
+        if identity.is_some() {
+            UDP_COUNTS.admitted.inc();
+        }
+        for packet in &mut fragments {
+            packet.lookup_budget.take();
         }
         let cache = if crate::timing::udp_cache_enabled() {
             self.snapshot.udp_rejections().cloned()
@@ -433,6 +621,7 @@ impl NewFlow {
         );
         let connection_id = tracked.id();
         let session = Session {
+            identity,
             event_path,
             connection_id,
             peers: self.peers,
@@ -449,12 +638,17 @@ impl NewFlow {
         };
         dns::scope(
             dns_policy,
-            crate::timing::measure_udp(connection_id, &route, session.run(first, packets)),
+            crate::timing::measure_udp(
+                connection_id,
+                &route,
+                session.run(first, fragments, packets),
+            ),
         )
         .await;
     }
 }
 struct Session {
+    identity: Option<Arc<initial::Identity>>,
     event_path: crate::path_events::Path,
     connection_id: u64,
     peers: Endpoints,
@@ -470,7 +664,7 @@ struct Session {
     cache: Option<Arc<udp_route::RejectCache>>,
 }
 impl Session {
-    async fn run(mut self, first: Queued, packets: mpsc::Receiver<Queued>) {
+    async fn run(mut self, first: Queued, fragments: Vec<Queued>, packets: mpsc::Receiver<Queued>) {
         let initial = quic_initial(self.peers.destination.port(), &first.bytes);
         // The datagram can be replayed only when it carries a single Initial.
         // A coalesced packet may carry 0-RTT application data.
@@ -487,8 +681,11 @@ impl Session {
                 .or_else(|| (!path.addresses.is_empty()).then_some(path.addresses.as_slice()))
         });
         let open_budget = if initial {
-            self.budget
-                .min(self.initial_budget.saturating_mul(3).max(Duration::from_secs(3)))
+            self.budget.min(
+                self.initial_budget
+                    .saturating_mul(3)
+                    .max(Duration::from_secs(3)),
+            )
         } else {
             self.budget
         };
@@ -504,6 +701,8 @@ impl Session {
             packets,
             FirstDatagram {
                 packet: first,
+                identity: self.identity,
+                fragments,
                 sent,
                 answered,
                 retry_initial: retry_initial.then_some(self.initial_budget),
@@ -523,7 +722,11 @@ impl Session {
                 .await
                 .is_err()
             {
-                crate::timing::finish_connection("cancelled", self.peers.client.ip(), &self.policy_target);
+                crate::timing::finish_connection(
+                    "cancelled",
+                    self.peers.client.ip(),
+                    &self.policy_target,
+                );
                 return;
             }
             tokio::select! {
@@ -595,6 +798,8 @@ async fn transfer(
 ) -> io::Result<()> {
     let FirstDatagram {
         packet,
+        identity,
+        fragments,
         sent,
         answered,
         retry_initial,
@@ -611,6 +816,9 @@ async fn transfer(
     crate::timing::stage("udp-first-reply");
     let sent_at = Instant::now();
     let _ = sent.send(sent_at);
+    for fragment in fragments {
+        timeout(budget, flow.send(&fragment.bytes)).await??;
+    }
     let mut got_reply = Some(answered);
     if let Some((candidates, window)) = candidates.zip(retry_initial) {
         // Do not poll queued client datagrams until the first QUIC reply selects a peer.
@@ -619,6 +827,9 @@ async fn transfer(
             .await?;
         flow = winner;
         flow.direct_result(Ok(()));
+        if let Some(id) = &identity {
+            id.observe_reply(&reply);
+        }
         replies.send_to(&reply, peers.client).await?;
         crate::timing::finish_connection("ok", peers.client.ip(), policy_target);
         crate::timing::stage("udp-transfer");
@@ -650,7 +861,11 @@ async fn transfer(
                 if got_reply.is_some() {
                     flow.direct_result(reply.as_ref().map(|_| ()).map_err(io::Error::kind));
                 }
-                replies.send_to(&reply?, peers.client).await?;
+                let reply = reply?;
+                if let Some(id) = &identity {
+                    id.observe_reply(&reply);
+                }
+                replies.send_to(&reply, peers.client).await?;
                 if let Some(signal) = got_reply.take() {
                     crate::timing::finish_connection("ok", peers.client.ip(), policy_target);
                     crate::timing::stage("udp-transfer");
@@ -736,7 +951,7 @@ impl Ingress {
                         continue;
                     }
                     if let Some(flow) = flows.get(&peers) {
-                        if flow.literal_identity_current(&runtime, peers) {
+                        if flow.identity_current(&runtime, peers, &packet.bytes) {
                             if flow.path.get().is_none() && !packet.reserve_for_lookup(&lookup_bytes) {
                                 self.stats.lookup_budget_drops.inc();
                                 continue;
@@ -795,14 +1010,39 @@ impl Ingress {
                     } else {
                         desktop.or_else(|| snapshot.decide_or_resolve(&policy_target, address, source))
                     };
+                    let mut initial = None;
                     let plan = match decision {
+                        Some((Route::Reject, _, _, RejectReason::MissingDomain))
+                            if shared_candidates.is_empty()
+                                && policy_target == target
+                                && address.is_some_and(dns::provider_hosts::public_address)
+                                && dns_policy.is_some()
+                                && quic_initial(peers.destination.port(), &packet.bytes) =>
+                        {
+                            UDP_COUNTS.attempted.inc();
+                            let Some(identity) = initial::Identity::parse(&packet.bytes) else {
+                                UDP_COUNTS.unavailable.inc();
+                                reject(peers, &packet.bytes, &errors, RejectReason::MissingDomain, "unavailable");
+                                continue;
+                            };
+                            let Some((slot, recovery_slot)) = RECOVERIES.try_acquire().ok()
+                                .and_then(|limit| lookups.clone().try_acquire_owned().ok().map(|slot| (slot, limit)))
+                                .filter(|_| packet.reserve_for_lookup(&lookup_bytes)) else {
+                                UDP_COUNTS.busy.inc();
+                                reject(peers, &packet.bytes, &errors, RejectReason::MissingDomain, "busy");
+                                continue;
+                            };
+                            let connection = Arc::new(identity);
+                            initial = Some(connection.clone());
+                            RoutePlan::Recover(slot, recovery_slot, connection)
+                        }
                         Some((route,policy,chain,reason)) => {
                             let private_peer = if shared_candidates.is_empty() {
                                 snapshot.private_direct_peer(route, &target, &policy_target, source)
                             } else {
                                 None
                             };
-                            let _ = path.set(PolicyPath {route:route.clone(), addresses: Vec::new(), private_peer});
+                            let _ = path.set(PolicyPath {route:route.clone(), addresses: Vec::new(), private_peer, recovered: None});
                             RoutePlan::Ready(route.clone(),policy,chain,reason)
                         }
                         None => {
@@ -823,7 +1063,7 @@ impl Ingress {
                     let id = seq;
                     let (tx, rx) = mpsc::channel(FLOW_QUEUE_CAPACITY);
                     flows.insert(peers, ActiveFlow {
-                        id, packets: tx, approved: approval, profile_id: profile_id.clone(),
+                        id, initial, packets: tx, approved: approval, profile_id: profile_id.clone(),
                         fingerprint: profile.fingerprint(), policy_target: policy_target.clone(), shared_candidates, address, path: path.clone(),
                     });
                     let new_flow = NewFlow { peers, target, policy_target, path, generation: *generation, snapshot, approved, changes: changes.clone(), errors: errors.clone(), initial_budget };
@@ -876,7 +1116,10 @@ mod tests {
         let assigned = batch.pending.pop_front().unwrap();
         batch.discard_pending(&stats);
         assert!(batch.pending.is_empty());
-        assert_eq!(json!(stats)["generationDrops"], BATCH_BYTES.div_ceil(65535) - 1);
+        assert_eq!(
+            json!(stats)["generationDrops"],
+            BATCH_BYTES.div_ceil(65535) - 1
+        );
         assert_eq!(pool.available_permits(), BUFFER_BYTES - 65535 - 64);
         drop(assigned);
         assert_eq!(pool.available_permits(), BUFFER_BYTES);
@@ -888,18 +1131,30 @@ mod tests {
         let pool = Arc::new(Semaphore::new(BUFFER_BYTES));
         let mut batch = ReceiveBatch::new();
         let peer = Endpoints::sample(5000);
-        batch.drain_ready((peer, 0), &pool, &stats, |_| Err(io::ErrorKind::WouldBlock.into()));
+        batch.drain_ready((peer, 0), &pool, &stats, |_| {
+            Err(io::ErrorKind::WouldBlock.into())
+        });
         assert!(batch.pending.pop_front().unwrap().1.bytes.is_empty());
         assert!(batch.error.is_none());
-        let limit = pool.clone().try_acquire_many_owned((BUFFER_BYTES - 65) as u32).unwrap();
+        let limit = pool
+            .clone()
+            .try_acquire_many_owned((BUFFER_BYTES - 65) as u32)
+            .unwrap();
         let mut i = 0;
         batch.drain_ready((peer, 1), &pool, &stats, |_| {
             i += 1;
-            if i == 1 { Ok((peer, 1)) } else { Err(io::ErrorKind::InvalidData.into()) }
+            if i == 1 {
+                Ok((peer, 1))
+            } else {
+                Err(io::ErrorKind::InvalidData.into())
+            }
         });
         assert_eq!(batch.pending.len(), 1);
         assert_eq!(json!(stats)["budgetDrops"], 1);
-        assert_eq!(batch.error.take().unwrap().kind(), io::ErrorKind::InvalidData);
+        assert_eq!(
+            batch.error.take().unwrap().kind(),
+            io::ErrorKind::InvalidData
+        );
         drop(limit);
         drop(batch);
         assert_eq!(pool.available_permits(), BUFFER_BYTES);
@@ -945,7 +1200,12 @@ mod tests {
         ] {
             assert!(retry_receive(kind), "{kind:?} should be retried");
         }
-        for code in [libc::ENOBUFS, libc::ENETRESET, libc::EHOSTDOWN, libc::EPROTO] {
+        for code in [
+            libc::ENOBUFS,
+            libc::ENETRESET,
+            libc::EHOSTDOWN,
+            libc::EPROTO,
+        ] {
             assert!(retry_receive_error(&io::Error::from_raw_os_error(code)));
         }
         assert!(!retry_receive(io::ErrorKind::PermissionDenied));

@@ -29,6 +29,8 @@ Linux 下，每个地址族有一个透明 UDP 监听器。客户端发往远端
 
 结合相同网络命名空间的 `/proc/net/udp` 和 `/proc/net/udp6` 中对应监听器的 `drops` 增量核实入口损失。系统的 `RcvbufErrors` 还包含其他套接字，不与入口计数相加。准入拒绝保留在 `diagnostics.admissionDenials.transparentUdp`。入口没有新增丢包时，还需检查上游套接字、客户端、路径和实际应用时延。
 
+若 `policyRejectDetails` 中的 `missing-domain` 增长，可按[透明 UDP 策略拒绝来源](UDP_REJECTIONS.md)核对来源地址、端口和域名恢复结果。
+
 ## 隔离复测
 
 在隔离 Linux 来宾中用 veth 连接客户端、透明路由和回显源站。保持 World 启动及发包期间 `rmem_default`、`rmem_max` 均为 212992。先核实原版与候选的监听容量，再取每轮的计数增量。
