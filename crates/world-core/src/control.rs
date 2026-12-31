@@ -21,7 +21,7 @@ impl Reply {
     fn into_frame(mut self) -> io::Result<Vec<u8>> {
         let mut frame = serde_json::to_vec(&self)?;
         // Drop optional status fields newest first to keep previously readable replies.
-        for name in ["domainRecovery", "flowCapacity", "admissionDenials"] {
+        for name in ["udpIngress", "domainRecovery", "flowCapacity", "admissionDenials"] {
             if frame.len() < MANAGEMENT_FRAME_LIMIT { break; }
             if let Self::Result(value) = &mut self
                 && let Some(fields) = value.get_mut("diagnostics").and_then(|v| v.as_object_mut())
@@ -66,6 +66,30 @@ mod frame_tests {
 
     fn status(rows: &Value, padding: usize) -> Value {
         json!({"nodes": "x".repeat(padding), "diagnostics": {"recentDials": [], "recentDirectDials": rows}})
+    }
+
+    #[test]
+    fn udp_ingress_is_optional_before_any_existing_diagnostics_are_trimmed() {
+        let mut legacy = status(&json!(["new", "old"]), 0);
+        legacy["diagnostics"]["domainRecovery"] = json!(&*crate::domain_recovery::COUNTS);
+        legacy["diagnostics"]["flowCapacity"] = json!({"udp": 8192});
+        legacy["diagnostics"]["admissionDenials"] = json!({"transparentUdp": {"poolFull": 1}});
+        let counters = json!({
+            "ipv4": crate::diagnostics::UdpIngress::default(),
+            "ipv6": crate::diagnostics::UdpIngress::default(),
+        });
+        let mut current = legacy.clone();
+        current["diagnostics"]["udpIngress"] = counters;
+        let normal = Reply::Result(current.clone()).into_frame().unwrap();
+        assert_eq!(serde_json::from_slice::<Value>(&normal).unwrap()["result"], current);
+
+        let size = Reply::Result(legacy.clone()).into_frame().unwrap().len();
+        legacy["nodes"] = "p".repeat(MANAGEMENT_FRAME_LIMIT - size).into();
+        current["nodes"] = legacy["nodes"].clone();
+        let frame = Reply::Result(current).into_frame().unwrap();
+        assert_eq!(frame.len(), MANAGEMENT_FRAME_LIMIT);
+        assert_eq!(frame.last(), Some(&b'\n'));
+        assert_eq!(serde_json::from_slice::<Value>(&frame).unwrap()["result"], legacy);
     }
 
     #[test]

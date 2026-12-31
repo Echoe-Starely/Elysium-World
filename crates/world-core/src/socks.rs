@@ -25,6 +25,16 @@ pub struct Target {
 }
 
 impl Target {
+    pub(crate) fn from_ip(ip: IpAddr, port: u16) -> io::Result<Self> {
+        if port == 0 {
+            return Err(io::Error::new(ErrorKind::InvalidInput, "zero target port"));
+        }
+        Ok(Self {
+            host: Host::Ip(ip),
+            port,
+        })
+    }
+
     pub(crate) fn port(&self) -> u16 {
         self.port
     }

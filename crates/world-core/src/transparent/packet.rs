@@ -1,5 +1,6 @@
 //! A received datagram includes the original destination and the client's ingress
 //! interface. Responses and errors are always sent back through that interface.
+use crate::diagnostics::{self, UdpIngress};
 use socket2::{Domain, Protocol, Socket, Type};
 use std::io;
 use std::mem::{size_of, zeroed};
@@ -18,15 +19,18 @@ pub(super) struct Endpoints {
 }
 
 fn option(socket: &Socket, level: i32, option: i32) -> io::Result<()> {
-    let enabled: libc::c_int = 1;
-    // Linux takes a pointer to an int for these boolean socket options.
+    int_option(socket, level, option, 1)
+}
+
+fn int_option(socket: &Socket, level: i32, option: i32, value: libc::c_int) -> io::Result<()> {
+    // Linux takes a pointer to an int for these socket options.
     if unsafe {
         libc::setsockopt(
             socket.as_raw_fd(),
             level,
             option,
-            ptr::from_ref(&enabled).cast(),
-            size_of::<i32>() as _,
+            ptr::from_ref(&value).cast(),
+            size_of_val(&value) as _,
         )
     } < 0
     {
@@ -50,10 +54,44 @@ fn socket(address: SocketAddr) -> io::Result<Socket> {
     s.set_nonblocking(true)?;
     Ok(s)
 }
-pub(crate) struct Ingress(AsyncFd<Socket>);
+// Linux reports twice the SO_RCVBUF request, including its accounting overhead.
+// Only the two shared ingress sockets need burst headroom. Keep per-flow
+// sockets and the host defaults untouched. Allow for skb overhead: a burst
+// of 768 1200-byte packets plus small ACKs overflowed a 1 MiB receive queue.
+const RECEIVE_BYTES: usize = 2 * 1024 * 1024;
+
+fn listener_socket(addr: SocketAddr) -> io::Result<Socket> {
+    let s = socket(addr)?;
+    let Ok(inherited) = s.recv_buffer_size() else {
+        return Ok(s);
+    };
+    if inherited >= RECEIVE_BYTES {
+        return Ok(s);
+    }
+    let request = RECEIVE_BYTES / 2;
+    let _ = s.set_recv_buffer_size(request);
+    if s.recv_buffer_size().is_ok_and(|size| size < RECEIVE_BYTES) {
+        // Small router defaults may clamp the normal request. When the
+        // existing service has CAP_NET_ADMIN, ask for the same fixed size on
+        // this listener only. Unprivileged installations keep the clamped size.
+        let _ = int_option(&s, libc::SOL_SOCKET, libc::SO_RCVBUFFORCE, request as _);
+    }
+    if s.recv_buffer_size().is_ok_and(|size| size < inherited) {
+        // An unusually high rmem_default may exceed twice rmem_max.
+        return socket(addr);
+    }
+    Ok(s)
+}
+
+pub(crate) struct Ingress {
+    socket: AsyncFd<Socket>,
+    pub(super) stats: &'static UdpIngress,
+}
+
 impl Ingress {
     pub fn bind(addr: SocketAddr) -> io::Result<Self> {
-        let s = socket(addr)?;
+        let s = listener_socket(addr)?;
+        let overflow = option(&s, libc::SOL_SOCKET, libc::SO_RXQ_OVFL).is_ok();
         if addr.is_ipv4() {
             option(&s, libc::IPPROTO_IP, libc::IP_PKTINFO)?;
             option(&s, libc::IPPROTO_IP, libc::IP_RECVORIGDSTADDR)?;
@@ -64,12 +102,22 @@ impl Ingress {
         s.bind(&addr.into())?;
         // This Socket owns a stable fd; it is never replaced or deregistered
         // during the AsyncFd lifetime.
-        Ok(Self(unsafe { AsyncFd::register(s) }?))
+        let stats = diagnostics::udp_ingress(addr.is_ipv4());
+        stats.configure(s.recv_buffer_size().unwrap_or_default(), overflow);
+        Ok(Self {
+            socket: unsafe { AsyncFd::register(s) }?,
+            stats,
+        })
     }
     pub(super) async fn receive(&self, buf: &mut [u8]) -> io::Result<(Endpoints, usize)> {
-        self.0
-            .async_io(tokio::io::Interest::READABLE, |s| receive(s, buf))
+        self.socket
+            .async_io(tokio::io::Interest::READABLE, |s| receive(s, buf, self.stats))
             .await
+    }
+
+    pub(super) fn try_receive(&self, buf: &mut [u8]) -> io::Result<(Endpoints, usize)> {
+        self.socket
+            .try_io(tokio::io::Interest::READABLE, |s| receive(s, buf, self.stats))
     }
 }
 
@@ -103,7 +151,7 @@ unsafe fn address(data: *const u8, len: usize) -> Option<SocketAddr> {
         _ => None,
     }
 }
-fn receive(s: &Socket, buf: &mut [u8]) -> io::Result<(Endpoints, usize)> {
+fn receive(s: &Socket, buf: &mut [u8], stats: &UdpIngress) -> io::Result<(Endpoints, usize)> {
     let bad = || {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -144,6 +192,9 @@ fn receive(s: &Socket, buf: &mut [u8]) -> io::Result<(Endpoints, usize)> {
             let len = (header.cmsg_len as usize).saturating_sub(libc::CMSG_LEN(0) as usize);
             let data = libc::CMSG_DATA(c);
             match (header.cmsg_level, header.cmsg_type) {
+                (libc::SOL_SOCKET, libc::SO_RXQ_OVFL) if len >= size_of::<u32>() => {
+                    stats.observe_overflow(ptr::read_unaligned(data.cast::<u32>()));
+                }
                 (libc::IPPROTO_IP, libc::IP_ORIGDSTADDR)
                 | (libc::IPPROTO_IPV6, libc::IPV6_ORIGDSTADDR) => destination = address(data, len),
                 (libc::IPPROTO_IP, libc::IP_PKTINFO) if len >= size_of::<libc::in_pktinfo>() => {
@@ -184,6 +235,15 @@ fn receive(s: &Socket, buf: &mut [u8]) -> io::Result<(Endpoints, usize)> {
 }
 
 impl Endpoints {
+    #[cfg(test)]
+    pub(super) fn sample(port: u16) -> Self {
+        Self {
+            client: (Ipv4Addr::new(192, 0, 2, 1), port).into(),
+            destination: (Ipv4Addr::new(198, 51, 100, 2), 443).into(),
+            interface: NonZeroU32::MIN,
+        }
+    }
+
     fn bind_to_client_interface(&self, s: &Socket) -> io::Result<()> {
         if self.client.is_ipv4() {
             s.bind_device_by_index_v4(Some(self.interface))

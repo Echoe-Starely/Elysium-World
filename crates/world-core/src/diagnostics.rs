@@ -2,7 +2,7 @@
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::io;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock};
 
 #[derive(Default, Serialize)]
@@ -16,6 +16,67 @@ impl Counter {
 
     fn get(&self) -> u64 {
         self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Each address family has one transparent UDP listener and one receive loop.
+/// Status readers may sample independently, including before a listener starts.
+#[derive(Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UdpIngress {
+    buffer_bytes: AtomicUsize,
+    overflow_enabled: AtomicBool,
+    overflow_seen: AtomicBool,
+    kernel_drops: AtomicU64,
+    batch_peak: AtomicUsize,
+    buffered_bytes_peak: AtomicUsize,
+    received: AtomicU64,
+    pub(crate) budget_drops: Counter,
+    pub(crate) lookup_budget_drops: Counter,
+    pub(crate) lookup_busy_drops: Counter,
+    pub(crate) generation_drops: Counter,
+    pub(crate) queue_full: Counter,
+    pub(crate) queue_closed: Counter,
+    pub(crate) invalid_datagrams: Counter,
+    pub(crate) receive_retries: Counter,
+}
+
+static UDP_INGRESS: LazyLock<[UdpIngress; 2]> = LazyLock::new(Default::default);
+
+pub(crate) fn udp_ingress(ipv4: bool) -> &'static UdpIngress {
+    &UDP_INGRESS[usize::from(!ipv4)]
+}
+
+#[cfg(any(target_os = "linux", test))]
+impl UdpIngress {
+    pub(crate) fn configure(&self, buffer_bytes: usize, overflow_enabled: bool) {
+        self.buffer_bytes.store(buffer_bytes, Ordering::Relaxed);
+        self.overflow_enabled.store(overflow_enabled, Ordering::Relaxed);
+    }
+
+    /// SO_RXQ_OVFL reports a cumulative u32 on a later successful receive.
+    /// The low half of the extended counter is the previous socket sample.
+    pub(crate) fn observe_overflow(&self, total: u32) {
+        let prior = self.kernel_drops.load(Ordering::Relaxed);
+        let delta = total.wrapping_sub(prior as u32);
+        if delta != 0 {
+            self.kernel_drops.store(prior.wrapping_add(u64::from(delta)), Ordering::Relaxed);
+        }
+        if !self.overflow_seen.load(Ordering::Relaxed) {
+            self.overflow_seen.store(true, Ordering::Relaxed);
+        }
+    }
+
+    pub(crate) fn observe_batch(&self, packets: usize, buffered_bytes: usize) {
+        // A single writer per listener avoids a locked update for every batch.
+        let received = self.received.load(Ordering::Relaxed);
+        self.received.store(received.wrapping_add(packets as u64), Ordering::Relaxed);
+        if packets > self.batch_peak.load(Ordering::Relaxed) {
+            self.batch_peak.store(packets, Ordering::Relaxed);
+        }
+        if buffered_bytes > self.buffered_bytes_peak.load(Ordering::Relaxed) {
+            self.buffered_bytes_peak.store(buffered_bytes, Ordering::Relaxed);
+        }
     }
 }
 
@@ -278,6 +339,7 @@ pub(crate) fn status(standby: Option<&crate::preconnect::Standby>, capacity: &cr
         .map(|(name, counts)| (name.to_string(), json!(counts))).collect();
     json!({ "version": 1, "instance": instance(), "failures": failures, "policyRejects": policy_rejects, "policyRejectDetails": policy_reject_details, "admissionDenials": admission, "flowCapacity": capacity,
         "domainRecovery": &*crate::domain_recovery::COUNTS,
+        "udpIngress": { "ipv4": udp_ingress(true), "ipv6": udp_ingress(false) },
         "preconnect": preconnect, "recentDials": crate::timing::recent_dials(),
         "recentDirectDials": crate::timing::recent_direct_dials(), "recentPathEvents": crate::path_events::recent() })
 }
@@ -285,6 +347,48 @@ pub(crate) fn status(standby: Option<&crate::preconnect::Standby>, capacity: &cr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn udp_ingress_distinguishes_missing_zero_repeated_and_wrapped_reports() {
+        let ingress = UdpIngress::default();
+        assert_eq!(json!(ingress)["overflowEnabled"], false);
+        ingress.configure(425_984, true);
+        assert_eq!(json!(ingress)["overflowSeen"], false);
+        ingress.observe_overflow(0);
+        assert_eq!(json!(ingress)["overflowSeen"], true);
+        assert_eq!(json!(ingress)["kernelDrops"], 0);
+        for report in [7, 7, u32::MAX, 0, 3, 3] {
+            ingress.observe_overflow(report);
+        }
+        assert_eq!(json!(ingress)["kernelDrops"], (1_u64 << 32) + 3);
+        assert!(!std::ptr::eq(udp_ingress(true), udp_ingress(false)));
+    }
+
+    #[test]
+    fn udp_ingress_preserves_independent_peaks_and_fixed_counter_names() {
+        let ingress = UdpIngress::default();
+        ingress.configure(425_984, true);
+        ingress.observe_overflow(68);
+        ingress.observe_overflow(68);
+        ingress.observe_batch(16, 2048);
+        ingress.observe_batch(4, 4096);
+        ingress.observe_batch(1, 0);
+        ingress.budget_drops.inc();
+        ingress.lookup_budget_drops.inc();
+        ingress.lookup_busy_drops.inc();
+        ingress.generation_drops.inc();
+        ingress.queue_full.inc();
+        ingress.queue_closed.inc();
+        ingress.invalid_datagrams.inc();
+        ingress.receive_retries.inc();
+        assert_eq!(json!(ingress), json!({
+            "bufferBytes": 425984, "overflowEnabled": true, "overflowSeen": true,
+            "kernelDrops": 68, "received": 21, "batchPeak": 16, "bufferedBytesPeak": 4096,
+            "budgetDrops": 1, "lookupBudgetDrops": 1, "lookupBusyDrops": 1,
+            "generationDrops": 1, "queueFull": 1, "queueClosed": 1,
+            "invalidDatagrams": 1, "receiveRetries": 1
+        }));
+    }
 
     #[test]
     fn rejection_summaries_are_exact_across_concurrent_writers_and_quiet_windows() {

@@ -1,13 +1,13 @@
 use super::packet::{Endpoints, Ingress};
 use crate::{
-    diagnostics::{RejectReason, Source},
+    diagnostics::{RejectReason, Source, UdpIngress},
     dns,
     profile::Route,
     runtime::{Runtime, Snapshot},
     socks::Target,
     udp_route,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
@@ -20,6 +20,10 @@ const UDP_IDLE: Duration = Duration::from_secs(120);
 const RECEIVE_RETRY_DELAY: Duration = Duration::from_millis(25);
 const FLOW_QUEUE_CAPACITY: usize = 128;
 const BUFFER_BYTES: usize = 16 * 1024 * 1024;
+// Drain only what is ready. Bound both small-packet work and jumbo-packet
+// storage before returning to the policy/worker select.
+const BATCH_PACKETS: usize = 32;
+const BATCH_BYTES: usize = 128 * 1024;
 // A slow policy resolver must leave workers and packet storage for established
 // flows and for routes which can be selected from the domain alone.
 const MAX_POLICY_LOOKUPS: usize = 64;
@@ -68,12 +72,108 @@ struct Queued {
 }
 
 impl Queued {
+    fn copy_from(data: &[u8], pool: &Arc<Semaphore>) -> Option<Self> {
+        let reservation = pool
+            .clone()
+            .try_acquire_many_owned((data.len() + 64) as u32)
+            .ok()?;
+        Some(Self {
+            bytes: data.to_vec(),
+            _budget: reservation,
+            lookup_budget: None,
+        })
+    }
+
     fn reserve_for_lookup(&mut self, pool: &Arc<Semaphore>) -> bool {
         self.lookup_budget = pool
             .clone()
             .try_acquire_many_owned((self.bytes.len() + 64) as u32)
             .ok();
         self.lookup_budget.is_some()
+    }
+}
+
+type Datagram = (Endpoints, Queued);
+
+struct ReceiveBatch {
+    buf: Vec<u8>,
+    pending: VecDeque<Datagram>,
+    error: Option<io::Error>,
+}
+
+impl ReceiveBatch {
+    fn new() -> Self {
+        Self {
+            buf: vec![0; 65535],
+            pending: VecDeque::with_capacity(BATCH_PACKETS),
+            error: None,
+        }
+    }
+
+    fn discard_pending(&mut self, stats: &UdpIngress) {
+        for _ in self.pending.drain(..) {
+            stats.generation_drops.inc();
+        }
+    }
+
+    async fn next(
+        &mut self,
+        ingress: &Ingress,
+        pool: &Arc<Semaphore>,
+    ) -> io::Result<Option<Datagram>> {
+        if let Some(datagram) = self.pending.pop_front() {
+            return Ok(Some(datagram));
+        }
+        if let Some(error) = self.error.take() {
+            return Err(error);
+        }
+        let first = ingress.receive(&mut self.buf).await?;
+        self.drain_ready(first, pool, ingress.stats, |buf| ingress.try_receive(buf));
+        Ok(self.pending.pop_front())
+    }
+
+    fn drain_ready(
+        &mut self,
+        mut current: (Endpoints, usize),
+        pool: &Arc<Semaphore>,
+        stats: &UdpIngress,
+        mut receive: impl FnMut(&mut [u8]) -> io::Result<(Endpoints, usize)>,
+    ) {
+        let mut count = 0;
+        let mut bytes = 0;
+        loop {
+            let (peers, n) = current;
+            count += 1;
+            bytes += n;
+            // Charge each copy once, from receive through final transfer.
+            if let Some(packet) = Queued::copy_from(&self.buf[..n], pool) {
+                self.pending.push_back((peers, packet));
+            } else {
+                stats.budget_drops.inc();
+            }
+            if count == BATCH_PACKETS || bytes >= BATCH_BYTES {
+                break;
+            }
+            match receive(&mut self.buf) {
+                Ok(datagram) => current = datagram,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    // Report the error after handing off earlier valid packets.
+                    self.error = Some(e);
+                    break;
+                }
+            }
+        }
+        stats.observe_batch(count, BUFFER_BYTES - pool.available_permits());
+    }
+}
+
+fn enqueue(tx: &mpsc::Sender<Queued>, packet: Queued, stats: &UdpIngress) {
+    // A slow or closing flow must never pause the shared reader.
+    match tx.try_send(packet) {
+        Ok(()) => (),
+        Err(mpsc::error::TrySendError::Full(_)) => stats.queue_full.inc(),
+        Err(mpsc::error::TrySendError::Closed(_)) => stats.queue_closed.inc(),
     }
 }
 
@@ -581,12 +681,14 @@ impl Ingress {
             count: 0,
         }));
         let mut seq = 0u64;
-        let mut buf = vec![0; 65535];
+        let mut batch = ReceiveBatch::new();
         loop {
             tokio::select! {
                 biased;
                 changed = changes.changed() => {
                     if changed.is_err() { return Ok(()); }
+                    // Unclassified packets may predate a policy revocation.
+                    batch.discard_pending(self.stats);
                     let snapshot = runtime.snapshot();
                     flows.retain(|peers, flow| flow.revalidate(&snapshot, *peers));
                 }
@@ -603,10 +705,14 @@ impl Ingress {
                         }
                     }
                 }
-                datagram = self.receive(&mut buf) => {
-                    let (peers, n) = match datagram {
-                        Ok(data) => data,
-                        Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
+                datagram = batch.next(&self, &slots) => {
+                    let (peers, mut packet) = match datagram {
+                        Ok(Some(data)) => data,
+                        Ok(None) => continue,
+                        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                            self.stats.invalid_datagrams.inc();
+                            continue;
+                        }
                         Err(e)
                             if matches!(
                                 e.kind(),
@@ -616,6 +722,7 @@ impl Ingress {
                             continue;
                         }
                         Err(e) if retry_receive_error(&e) => {
+                            self.stats.receive_retries.inc();
                             if errors.lock().expect("UDP error limiter").allow() {
                                 eprintln!("world UDP ingress receive retry: {:?}", e.kind());
                             }
@@ -624,12 +731,17 @@ impl Ingress {
                         }
                         Err(e) => return Err(e),
                     };
-                    let Ok(reservation)=slots.clone().try_acquire_many_owned((n+64) as u32) else {continue};
-                    let mut packet=Queued{bytes:buf[..n].to_vec(),_budget:reservation,lookup_budget:None};
+                    if changes.has_changed().unwrap_or(true) {
+                        self.stats.generation_drops.inc();
+                        continue;
+                    }
                     if let Some(flow) = flows.get(&peers) {
                         if flow.literal_identity_current(&runtime, peers) {
-                            if flow.path.get().is_none() && !packet.reserve_for_lookup(&lookup_bytes) {continue;}
-                            let _ = flow.packets.try_send(packet);
+                            if flow.path.get().is_none() && !packet.reserve_for_lookup(&lookup_bytes) {
+                                self.stats.lookup_budget_drops.inc();
+                                continue;
+                            }
+                            enqueue(&flow.packets, packet, self.stats);
                             continue;
                         }
                         flows.remove(&peers);
@@ -695,10 +807,14 @@ impl Ingress {
                         }
                         None => {
                             let Ok(slot) = lookups.clone().try_acquire_owned() else {
+                                self.stats.lookup_busy_drops.inc();
                                 reject_initial(peers, &packet.bytes, &errors);
                                 continue;
                             };
-                            if !packet.reserve_for_lookup(&lookup_bytes) {continue;}
+                            if !packet.reserve_for_lookup(&lookup_bytes) {
+                                self.stats.lookup_budget_drops.inc();
+                                continue;
+                            }
                             RoutePlan::Resolve(slot)
                         }
                     };
@@ -726,6 +842,90 @@ impl Ingress {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn ready_burst_preserves_datagrams_and_yields_at_the_packet_limit() {
+        let stats = UdpIngress::default();
+        let pool = Arc::new(Semaphore::new(BUFFER_BYTES));
+        let mut batch = ReceiveBatch::new();
+        let mut seq = 0;
+        batch.drain_ready((Endpoints::sample(1000), 1), &pool, &stats, |buf| {
+            seq += 1;
+            buf[0] = seq;
+            Ok((Endpoints::sample(1000 + u16::from(seq % 2)), 1))
+        });
+        assert_eq!(batch.pending.len(), BATCH_PACKETS);
+        assert_eq!(json!(stats)["batchPeak"], BATCH_PACKETS);
+        assert_eq!(pool.available_permits(), BUFFER_BYTES - BATCH_PACKETS * 65);
+        for (i, (peer, packet)) in batch.pending.drain(..).enumerate() {
+            assert_eq!(peer, Endpoints::sample(1000 + (i % 2) as u16));
+            assert_eq!(packet.bytes, [i as u8]);
+        }
+        assert_eq!(pool.available_permits(), BUFFER_BYTES);
+    }
+
+    #[test]
+    fn publication_discards_unassigned_packets_and_releases_their_budget() {
+        let stats = UdpIngress::default();
+        let pool = Arc::new(Semaphore::new(BUFFER_BYTES));
+        let mut batch = ReceiveBatch::new();
+        let peer = Endpoints::sample(5000);
+        batch.drain_ready((peer, 65535), &pool, &stats, |_| Ok((peer, 65535)));
+        assert_eq!(batch.pending.len(), BATCH_BYTES.div_ceil(65535));
+        let assigned = batch.pending.pop_front().unwrap();
+        batch.discard_pending(&stats);
+        assert!(batch.pending.is_empty());
+        assert_eq!(json!(stats)["generationDrops"], BATCH_BYTES.div_ceil(65535) - 1);
+        assert_eq!(pool.available_permits(), BUFFER_BYTES - 65535 - 64);
+        drop(assigned);
+        assert_eq!(pool.available_permits(), BUFFER_BYTES);
+    }
+
+    #[test]
+    fn drain_stops_on_would_block_and_preserves_errors_after_good_packets() {
+        let stats = UdpIngress::default();
+        let pool = Arc::new(Semaphore::new(BUFFER_BYTES));
+        let mut batch = ReceiveBatch::new();
+        let peer = Endpoints::sample(5000);
+        batch.drain_ready((peer, 0), &pool, &stats, |_| Err(io::ErrorKind::WouldBlock.into()));
+        assert!(batch.pending.pop_front().unwrap().1.bytes.is_empty());
+        assert!(batch.error.is_none());
+        let limit = pool.clone().try_acquire_many_owned((BUFFER_BYTES - 65) as u32).unwrap();
+        let mut i = 0;
+        batch.drain_ready((peer, 1), &pool, &stats, |_| {
+            i += 1;
+            if i == 1 { Ok((peer, 1)) } else { Err(io::ErrorKind::InvalidData.into()) }
+        });
+        assert_eq!(batch.pending.len(), 1);
+        assert_eq!(json!(stats)["budgetDrops"], 1);
+        assert_eq!(batch.error.take().unwrap().kind(), io::ErrorKind::InvalidData);
+        drop(limit);
+        drop(batch);
+        assert_eq!(pool.available_permits(), BUFFER_BYTES);
+    }
+
+    #[test]
+    fn saturated_or_closed_flow_does_not_hold_other_flows_or_leak_permits() {
+        let stats = UdpIngress::default();
+        let pool = Arc::new(Semaphore::new(BUFFER_BYTES));
+        let lookups = Arc::new(Semaphore::new(65));
+        let make = || Queued::copy_from(&[42], &pool).unwrap();
+        let (tx, mut rx) = mpsc::channel(1);
+        let mut first = make();
+        assert!(first.reserve_for_lookup(&lookups));
+        enqueue(&tx, first, &stats);
+        let mut next = make();
+        assert!(!next.reserve_for_lookup(&lookups));
+        enqueue(&tx, next, &stats);
+        assert_eq!(json!(stats)["queueFull"], 1);
+        assert_eq!(rx.try_recv().unwrap().bytes, [42]);
+        assert_eq!(lookups.available_permits(), 65);
+        drop(rx);
+        enqueue(&tx, make(), &stats);
+        assert_eq!(json!(stats)["queueClosed"], 1);
+        assert_eq!(pool.available_permits(), BUFFER_BYTES);
+    }
 
     #[test]
     fn transient_receive_errors_stay_inside_the_udp_listener() {

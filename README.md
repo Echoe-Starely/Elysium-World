@@ -36,7 +36,7 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 | 自定义配置 | 可以导入自己的 YAML，保留原有配置并在配置列表里切换。 |
 | 运行诊断 | 在路由器上处理 DNS、TCP 和 UDP 流量，通过控制面板、规则和日志查看线路选择。 |
 
-World 1.1.13 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
+World 1.1.14 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
 
 ## 第一次配置
 
@@ -72,7 +72,9 @@ World 1.1.13 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC�
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.13 需要 Elysium OS r1294 或更高版本。** 从 1.1.12 升级时会重新加载管理服务，转发核心保持不变。r1294 和 r1298 的隔离升级测试中，转发进程均持续运行。从更早版本升级时，已有连接可能需要重连。无需重启路由器，更新后请刷新浏览器加载新版界面。World 负责校验预设、刷新订阅、恢复选线和转发流量。系统负责服务监管、防火墙、系统 DNS 接管和网络恢复。
+**World 1.1.14 需要 Elysium OS r1294 或更高版本。** 本次更新会重新加载转发核心，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
+
+本版优化了多台设备同时建立 UDP 连接时的收包和转发。IPv4 和 IPv6 的透明入口各自申请更大的接收缓冲，按批读取已到达的数据报。实际容量取决于系统限制和进程权限。World 不改动系统全局缓冲设置。
 
 打开 World 或按 F5 后，主页收到运行状态就会显示开关。控制面板和规则页会核对运行配置，暂时读不到数据时会重试，不再把读取失败显示为 0 条规则。切回订阅页会保留当前表单和草稿。主动刷新配置列表或重新选择配置时，页面会核对源文件。未保存的草稿只在当前页面中保留，请在按 F5 或安装更新前保存。
 
@@ -113,6 +115,8 @@ export WORLD_API="$PWD/.tmp/world-api-target/x86_64-unknown-linux-musl/release/w
 
 ### 本地测试
 
+排查 UDP 丢包时，可对照[透明 UDP 接收与丢包诊断](Documentation/UDP_INGRESS.md)核对监听容量、分流队列和隔离测试结果。
+
 在仓库根目录执行。使用支持 Rust 2024 的 Linux 工具链，准备 C 编译器和 Cargo。首次构建需要获取锁定的 crates 和 Git 依赖，缓存完整后可加 `--offline`。
 
 ```sh
@@ -133,7 +137,7 @@ export CORE="$PWD/crates/world-core/target/x86_64-unknown-linux-musl/release/wor
 "$CORE" supports profile-v1
 ```
 
-1.1.13 沿用 1.1.12 的转发核心。完整安装包受系统 64 MiB 大小限制。发布时使用 GNU `strip` 和 [UPX 4.2.2](https://github.com/upx/upx/releases/tag/v4.2.2) 压缩核心，校验解压结果与去除符号后的文件一致，再和应用服务、界面一起打包签名。设备无需安装 UPX。与未压缩版本相比，启动时需要解压，耗时取决于 CPU。
+完整安装包受系统 64 MiB 大小限制。发布时使用 GNU `strip` 和 [UPX 4.2.2](https://github.com/upx/upx/releases/tag/v4.2.2) 压缩核心，校验解压结果与去除符号后的文件一致，再和应用服务、界面一起打包签名。设备无需安装 UPX。与未压缩版本相比，启动时需要解压，耗时取决于 CPU。
 
 ```sh
 set -eu

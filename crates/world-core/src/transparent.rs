@@ -75,7 +75,7 @@ fn original_target(destination: SocketAddr) -> io::Result<Target> {
             "non-forwardable transparent destination",
         ));
     }
-    Target::new(&ip.to_string(), destination.port())
+    Target::from_ip(ip, destination.port())
 }
 
 #[cfg(test)]
@@ -100,6 +100,8 @@ mod tests {
             "[ff02::1]:53",
             "[::ffff:127.0.0.1]:6500",
             "[fe80::1]:6500",
+            "192.0.2.1:0",
+            "[2001:db8::1]:0",
         ] {
             assert!(original_target(value.parse().unwrap()).is_err());
         }

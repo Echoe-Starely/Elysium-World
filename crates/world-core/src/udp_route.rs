@@ -222,10 +222,17 @@ struct Direct {
 
 impl Direct {
     async fn recv(&self) -> io::Result<Vec<u8>> {
-        let mut buf = vec![0; 65535];
-        let n = self.socket.recv(&mut buf).await?;
-        buf.truncate(n);
-        Ok(buf)
+        // A direct flow can sit idle for two minutes. Allocate only after
+        // readiness, including when this branch loses a select to client data.
+        loop {
+            self.socket.readable().await?;
+            let mut buf = Vec::with_capacity(65535);
+            match self.socket.try_recv_buf(&mut buf) {
+                Ok(_) => return Ok(buf),
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
     }
 }
 
@@ -743,6 +750,22 @@ pub(crate) async fn open(
 
 #[cfg(test)]
 mod tests {
+    #[tokio::test]
+    async fn direct_receive_after_cancellation_preserves_empty_and_large_datagrams() {
+        let peer = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        socket.connect(peer.local_addr().unwrap()).await.unwrap();
+        peer.connect(socket.local_addr().unwrap()).await.unwrap();
+        let direct = Direct { socket, index: 1 };
+        assert!(timeout(Duration::from_millis(5), direct.recv()).await.is_err());
+        for len in [0, 1200, 65507, 16] {
+            let body = vec![0x42; len];
+            peer.send(&body).await.unwrap();
+            let got = timeout(Duration::from_secs(2), direct.recv()).await.unwrap().unwrap();
+            assert_eq!(got, body);
+        }
+    }
+
     #[tokio::test]
     #[ignore = "requires tests/world_protocol_interop.py in an isolated namespace"]
     async fn native_protocol_matrix() {
