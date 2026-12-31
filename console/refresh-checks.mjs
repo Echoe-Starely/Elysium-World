@@ -21,7 +21,18 @@ export async function checkWorldRefresh(page, preset, check) {
   };
   const path = "**/api/v1/world/**";
   const text = label => page.locator(".world-view").getByText(label, {exact:true}).filter({visible:true}).first();
-  const menu = label => text(label).click();
+  const tab = label => page.locator(".world-view .os-tabs__list").getByText(label, {exact:true});
+  const menu = async label => {
+    // Older builds have a rules tab. On current builds, use the panel shortcut
+    // explicitly so the home page's identically named mode is never changed.
+    if (label === "规则" && !(await tab(label).count())) {
+      await tab("控制面板").click();
+      return page.getByRole("button", {name:"规则", exact:true}).click();
+    }
+    const back = page.getByRole("button", {name:"返回控制面板", exact:true});
+    if (label === "控制面板" && await back.isVisible()) return back.click();
+    return tab(label).click();
+  };
   const rules = page.locator(".world-rule-row");
   const input = page.getByLabel("订阅名称 1", {exact:true});
   const read = async route => {

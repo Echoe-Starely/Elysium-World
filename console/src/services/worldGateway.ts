@@ -1,9 +1,10 @@
 import {
   isWorldConfigSource, isWorldDashboard, isWorldLogs, isWorldProfiles, isWorldStatus, isWorldTask,
   isWorldYamlValidation,
-  type WorldAction, type WorldDelayResult,
+  type WorldAction, type WorldDashboard, type WorldDelayResult,
 } from "@elysium/os-contracts";
 import { GatewayHttpError } from "./authGateway";
+import { accessTargets, isWorldConnections } from "./worldAccess";
 
 async function request<T>(
   path: string, validate: (payload: unknown) => payload is T, init?: RequestInit,
@@ -67,6 +68,9 @@ export const worldGateway = {
       })),
     };
   },
+  connections: async (signal: AbortSignal, nodes?: WorldDashboard["nodes"]) => accessTargets(
+    await request("runtime/connections", isWorldConnections, { signal, redirect: "error" }), nodes,
+  ),
   logs: () => request("logs", isWorldLogs),
   select: (group: string, target: string, token: string) => request("action", (value): value is {
     receipt: { active: string; group: string; member: string; generation: number }

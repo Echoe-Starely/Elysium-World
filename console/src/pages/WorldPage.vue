@@ -14,6 +14,7 @@ import OsSelect from "../components/OsSelect.vue";
 import WorldPresetEditor from "../components/WorldPresetEditor.vue";
 import { buildPreset, newPreset, presetId, presetProblem, readPreset } from "../services/worldPreset";
 import WorldGroupCard from "../components/WorldGroupCard.vue";
+import WorldAccess from "../components/WorldAccess.vue";
 import WorldConnectionDiagnostics from "../components/WorldConnectionDiagnostics.vue";
 import WorldRecentDials from "../components/WorldRecentDials.vue";
 import { pathEventRows } from "../services/worldPathEvents";
@@ -35,8 +36,8 @@ const emit = defineEmits<{ theme: [value: "light" | "dark"]; close: []; sessionE
 const tabs = [
   { value: "home", label: "主页" },
   { value: "dashboard", label: "控制面板" },
-  { value: "rules", label: "规则" },
   { value: "subscriptions", label: "订阅" },
+  { value: "access", label: "访问查询" },
   { value: "logs", label: "日志" },
 ];
 const modes: { value: WorldProxyMode; label: string }[] = [
@@ -45,13 +46,16 @@ const modes: { value: WorldProxyMode; label: string }[] = [
   { value: "direct", label: "直连" },
 ];
 const preconnectOptions = [{ value: "off", label: "关闭" }, { value: "on", label: "开启" }];
-const active = ref(readApplicationTab("world"));
+const restoredTab = readApplicationTab("world");
+const rulesShown = ref(restoredTab === "rules");
+const active = ref(rulesShown.value ? "dashboard" : restoredTab);
+const access = ref<InstanceType<typeof WorldAccess>>();
 const status = ref<WorldStatus>();
 const profiles = ref<WorldProfile[]>([]);
 const dashboard = ref<WorldDashboard>();
 const localSelectionRevision = ref(0);
 const selecting = reactive(new Map<string, string>());
-const panelShown = computed(() => active.value === "dashboard" || active.value === "rules");
+const panelShown = computed(() => active.value === "dashboard");
 const profilesReady = ref(false);
 const scheduleProbe = createWorldProbeScheduler();
 // A member may dial through any other selector. The public catalog does not
@@ -94,7 +98,7 @@ const panelError = ref("");
 // rules. Surface it only where a profile is needed, including activation.
 const refreshError = computed(() => {
   if (panelShown.value && panelError.value) return panelError.value;
-  if (active.value === "subscriptions" || active.value === "dashboard"
+  if (active.value === "subscriptions" || (panelShown.value && !rulesShown.value)
       || (active.value === "home" && status.value && !status.value.enabled)) return profilesError.value;
   return "";
 });
@@ -182,6 +186,29 @@ const canToggle = computed(() => writable.value && (status.value?.enabled || (pr
 const currentProfile = computed(() => profiles.value.find(item => item.name === selectedProfile.value));
 const profileOptions = computed(() => profiles.value.map(({ name }) => ({ value: name, label: name })));
 const running = computed(() => status.value?.active === true);
+const accessUnavailable = computed(() => {
+  if (props.preview) return "预览模式下无法查看实际连接。";
+  if (!props.session?.authenticated || !props.session.capabilities.includes("network.read") || statusAuthError.value) {
+    return "需要网络读取权限才能查看连接。";
+  }
+  if (statusFailures.value) return "暂时无法确认 World 状态，正在重试。";
+  if (!status.value) return "正在检查 World 状态…";
+  if (status.value.safeMode) return "恢复模式下无法查看连接。";
+  if (!running.value) return "请先在主页启用 World。";
+  return "";
+});
+// An app can stay mounted while another workspace or tab is visible.
+watch([active, () => props.visible, () => props.session?.username, () => props.session?.csrfToken,
+  accessUnavailable, () => status.value?.diagnostics?.instance, () => status.value?.profile, () => status.value?.revision],
+  () => access.value?.stop(), { flush: "sync" });
+
+function closeWorld() {
+  access.value?.stop();
+  emit("close");
+}
+function readAccess(signal: AbortSignal) {
+  return gateway.connections(signal, dashboard.value?.nodes);
+}
 const editedProfile = computed(() => profiles.value.find(item => item.name === editedName.value));
 const editor = computed(() => editors.get(editedName.value));
 const subscriptionUsage = computed(() => {
@@ -257,6 +284,7 @@ const filteredLogs = computed(() => {
 
 function sessionError(cause: unknown) {
   if (!(cause instanceof GatewayHttpError) || ![401, 403].includes(cause.status)) return false;
+  access.value?.stop();
   if (cause.status === 401 && props.visible !== false) emit("sessionExpired");
   return true;
 }
@@ -286,7 +314,7 @@ const panelRead = createWorldRead(async signal => {
   const state = status.value;
   if (!state?.active || selecting.size) return;
   // A switch between the two reads must not apply another profile's groups.
-  if (!matchesStatus(view, state) || (!view.rules && (dashboard.value?.rules || active.value === "rules"))) {
+  if (!matchesStatus(view, state) || (!view.rules && (dashboard.value?.rules || rulesShown.value))) {
     throw new Error("World 面板状态未确认");
   }
   dashboard.value = view;
@@ -882,6 +910,7 @@ const logPoller = createVisiblePoller({
   },
   failed(cause) {
     if (cause instanceof GatewayHttpError && [401, 403].includes(cause.status)) {
+      access.value?.stop();
       logError.value = worldErrorMessage(cause);
       if (cause.status === 401) emit("sessionExpired");
     } else {
@@ -894,10 +923,16 @@ async function refreshLogsAndCounters() {
   await Promise.all([logPoller.refresh(), refresh()]);
 }
 
+function toggleRules() {
+  rulesShown.value = !rulesShown.value;
+  writeApplicationTab("world", rulesShown.value ? "rules" : "dashboard");
+  if (rulesShown.value && !dashboard.value?.rules) void refreshDashboard();
+}
+
 watch(active, value => {
-  writeApplicationTab("world", value);
-  if (panelShown.value && (!dashboard.value || panelError.value || performance.now() - panelUpdated > 8000
-      || (value === "rules" && !dashboard.value.rules))) void refreshDashboard();
+  rulesShown.value = false;
+  if (value !== "access") writeApplicationTab("world", value);
+  if (panelShown.value && (!dashboard.value || panelError.value || performance.now() - panelUpdated > 8000)) void refreshDashboard();
   if (value === "logs") void logPoller.refresh();
 });
 watch(() => props.visible, value => {
@@ -924,7 +959,7 @@ onBeforeUnmount(() => {
 <template>
   <div class="world-view world-view--native">
     <ApplicationFrame name="Elysium World" :logo="worldLogo" :theme="theme" v-model="active"
-      :tabs="tabs" @theme="emit('theme', $event)" @close="emit('close')">
+      :tabs="tabs" @theme="emit('theme', $event)" @close="closeWorld">
       <template #home>
         <PageHeading><h1>World</h1></PageHeading>
         <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
@@ -957,48 +992,54 @@ onBeforeUnmount(() => {
       </template>
 
       <template #dashboard>
-        <PageHeading class="world-dashboard-heading"><h1>控制面板</h1>
-          <OsSelect v-if="profilesReady" label="当前配置" :model-value="selectedProfile" :options="profileOptions"
+        <PageHeading class="world-dashboard-heading"><h1>{{ rulesShown ? "规则" : "控制面板" }}</h1>
+          <ActionButton glass :action="toggleRules">{{ rulesShown ? "返回控制面板" : "规则" }}</ActionButton>
+          <OsSelect v-if="!rulesShown && profilesReady" label="当前配置" :model-value="selectedProfile" :options="profileOptions"
             :disabled="busy || !profiles.length || !!profilesError || (running && !writable)" @update:model-value="selectProfile" />
-          <small v-if="running && dashboard">测速向 gstatic 发送两次 HTTPS 小请求。首次包含建连，复用在同一条连接上测量。“历史”保留之前线路的结果。</small>
+          <small v-if="!rulesShown && running && dashboard">测速向 gstatic 发送两次 HTTPS 小请求。首次包含建连，复用在同一条连接上测量。“历史”保留之前线路的结果。</small>
         </PageHeading>
-        <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
-        <OsGlass v-if="status && !running" class="card world-empty-state">
-          <h2>代理内核未启动</h2>
-          <p>{{ status.enabled ? "请查看 World 日志。需要恢复普通上网时，可在 World 主页关闭总开关。" : "先在订阅页导入配置，再启用。" }}</p>
-        </OsGlass>
-        <p v-else-if="!dashboard && !feedback" class="world-feedback" role="status">正在读取策略组…</p>
-        <p v-else-if="dashboard && !dashboard.groups.length" class="world-feedback" role="status">当前配置没有策略组。</p>
-        <div v-else-if="dashboard" ref="groupGrid" class="world-native-dashboard">
-          <div v-for="group in dashboard.groups" :key="group.name" class="world-group-slot">
-            <WorldGroupCard :key="JSON.stringify([dashboard.profile, dashboard.revision])" :group="group" :probe-context="probeContext" :schedule-probe="scheduleProbe" :writable="canSelect" :probes-paused="!writable" :pending-selection="selecting.get(group.name)"
-              :expanded="!collapsedGroups.has(group.name)" @update:expanded="setGroupExpanded(group.name, $event)"
-              :token="session?.csrfToken ?? undefined" :select="selectNode" />
+        <div v-show="!rulesShown">
+          <p v-if="feedback" class="world-feedback" role="status">{{ feedback }}</p>
+          <OsGlass v-if="status && !running" class="card world-empty-state">
+            <h2>代理内核未启动</h2>
+            <p>{{ status.enabled ? "请查看 World 日志。需要恢复普通上网时，可在 World 主页关闭总开关。" : "先在订阅页导入配置，再启用。" }}</p>
+          </OsGlass>
+          <p v-else-if="!dashboard && !feedback" class="world-feedback" role="status">正在读取策略组…</p>
+          <p v-else-if="dashboard && !dashboard.groups.length" class="world-feedback" role="status">当前配置没有策略组。</p>
+          <div v-else-if="dashboard" ref="groupGrid" class="world-native-dashboard">
+            <div v-for="group in dashboard.groups" :key="group.name" class="world-group-slot">
+              <WorldGroupCard :key="JSON.stringify([dashboard.profile, dashboard.revision])" :group="group" :probe-context="probeContext" :schedule-probe="scheduleProbe" :writable="canSelect" :probes-paused="!writable" :pending-selection="selecting.get(group.name)"
+                :expanded="!collapsedGroups.has(group.name)" @update:expanded="setGroupExpanded(group.name, $event)"
+                :token="session?.csrfToken ?? undefined" :select="selectNode" />
+            </div>
           </div>
+          <WorldRecentDials v-if="running && status?.diagnostics?.recentDials"
+            :key="status.diagnostics.instance" :dials="status.diagnostics.recentDials" :reset-paths="resetPaths" />
         </div>
-        <WorldRecentDials v-if="running && status?.diagnostics?.recentDials"
-          :key="status.diagnostics.instance" :dials="status.diagnostics.recentDials" :reset-paths="resetPaths" />
+        <template v-if="rulesShown">
+          <p v-if="statusWarning || error || refreshError" class="world-feedback" role="status">{{ statusWarning || error || refreshError }}</p>
+          <OsGlass class="card world-rule-panel" :aria-busy="!dashboard?.rules && (!status || running) && !refreshError && !statusWarning || undefined">
+            <div class="world-card-title"><div><h2>当前配置规则</h2>
+              <small v-if="dashboard?.rules">{{ dashboard.rules.length }} 条来自 World 原生内核</small>
+              <small v-else-if="status && !running">代理内核未启动</small>
+              <small v-else-if="!statusWarning && !refreshError" role="status">正在读取规则…</small></div>
+              <input v-model="ruleFilter" class="world-rule-search" placeholder="搜索规则" aria-label="搜索规则"></div>
+            <div v-if="dashboard?.rules" class="world-rule-table">
+              <div v-for="(rule, index) in filteredRules" :key="index" class="world-rule-row">
+                <span class="world-chip">{{ rule.type }}</span><code>{{ rule.payload }}</code><strong>{{ rule.proxy }}</strong>
+              </div>
+              <p v-if="!filteredRules.length" class="world-empty">{{ dashboard.rules.length ? "没有匹配的规则。" : "当前没有可显示的规则。" }}</p>
+            </div>
+            <div v-if="dashboard?.ruleProviders?.length" class="world-provider-section"><h3>规则集</h3>
+              <div class="world-provider-list"><span v-for="item in dashboard?.ruleProviders" :key="item.name" class="world-chip"
+                :data-status="item.status === 'ready' ? 'ready' : 'pending'">{{ item.name }} · {{ item.ruleCount ? item.ruleCount + " 条规则" : "尚未载入规则" }}</span></div></div>
+          </OsGlass>
+        </template>
       </template>
 
-      <template #rules>
-        <PageHeading><h1>规则</h1></PageHeading>
-        <p v-if="statusWarning || error || refreshError" class="world-feedback" role="status">{{ statusWarning || error || refreshError }}</p>
-        <OsGlass class="card world-rule-panel" :aria-busy="!dashboard?.rules && (!status || running) && !refreshError && !statusWarning || undefined">
-          <div class="world-card-title"><div><h2>当前配置规则</h2>
-            <small v-if="dashboard?.rules">{{ dashboard.rules.length }} 条来自 World 原生内核</small>
-            <small v-else-if="status && !running">代理内核未启动</small>
-            <small v-else-if="!statusWarning && !refreshError" role="status">正在读取规则…</small></div>
-            <input v-model="ruleFilter" class="world-rule-search" placeholder="搜索规则" aria-label="搜索规则"></div>
-          <div v-if="dashboard?.rules" class="world-rule-table">
-            <div v-for="(rule, index) in filteredRules" :key="index" class="world-rule-row">
-              <span class="world-chip">{{ rule.type }}</span><code>{{ rule.payload }}</code><strong>{{ rule.proxy }}</strong>
-            </div>
-            <p v-if="!filteredRules.length" class="world-empty">{{ dashboard.rules.length ? "没有匹配的规则。" : "当前没有可显示的规则。" }}</p>
-          </div>
-          <div v-if="dashboard?.ruleProviders?.length" class="world-provider-section"><h3>规则集</h3>
-            <div class="world-provider-list"><span v-for="item in dashboard?.ruleProviders" :key="item.name" class="world-chip"
-              :data-status="item.status === 'ready' ? 'ready' : 'pending'">{{ item.name }} · {{ item.ruleCount ? item.ruleCount + " 条规则" : "尚未载入规则" }}</span></div></div>
-        </OsGlass>
+      <template #access>
+        <WorldAccess v-if="active === 'access' && visible !== false" ref="access" :read-access="readAccess"
+          :unavailable="accessUnavailable" :expires-at="session?.expiresAt" @session-expired="emit('sessionExpired')" />
       </template>
 
       <template #subscriptions>
