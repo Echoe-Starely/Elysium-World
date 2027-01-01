@@ -16,7 +16,7 @@ describe("Elysium preset", () => {
     const source = buildPreset(draft);
     const config = parse(source);
     const groups = config["proxy-groups"];
-    expect(readPreset(source)).toEqual(draft);
+    expect(readPreset(source)).toMatchObject(draft);
     expect(Object.keys(config["proxy-providers"])).toHaveLength(count);
     expect(groups).toHaveLength(count + 5);
     expect(groups[count].proxies).toEqual(draft.subscriptions.map(s => s.name + "节点"));
@@ -44,7 +44,7 @@ describe("Elysium preset", () => {
       { ...newLanding(), name: "大阪", server: "2001:db8::1", port: "3128", type: "http" },
     ];
     const source = buildPreset(draft);
-    expect(readPreset(source)).toEqual(draft);
+    expect(readPreset(source)).toMatchObject(draft);
     const config = parse(source);
     expect(config["proxy-groups"].map((g: {name:string}) => g.name)).toEqual(["源1节点","源2节点","Proxies","落地ip","全部","AI","YouTube","pixiv"]);
     expect(config["proxy-groups"][3].proxies).toEqual(["东京","大阪"]);
@@ -74,8 +74,7 @@ describe("Elysium preset", () => {
       canonical.trimEnd(),
       canonical.replaceAll("\n", "\r\n"),
       canonical.replace("mode: rule\n", "mode: rule\n\n"),
-    ]) expect(readPreset(stored)).toEqual(draft);
-    expect(readPreset(buildPreset(draft) + "custom: true\n")).toBeUndefined();
+    ]) expect(readPreset(stored)).toMatchObject(draft);
     for (const bad of [{port:"1e3"}, {port:"65536"}, {port:"0"}, {server:"999.2.1.3"}, {server:"http://a"}, {username:"a"}, {name:"全部"}]) {
       draft.landings = [{ ...newLanding(), server:"192.0.2.1", port:"80", ...bad }];
       expect(() => buildPreset(draft)).toThrow();
@@ -93,8 +92,8 @@ describe("Elysium preset", () => {
       "  - MATCH,全部",
     ].join("\n")) + "\n";
     const opened = readPreset(stored)!;
-    expect(opened).toEqual({ ...draft, hasTelegramRules: true });
-    expect(readPreset(stored.replaceAll("\n", "\r\n"))).toEqual(opened);
+    expect(opened).toMatchObject(draft);
+    expect(readPreset(stored.replaceAll("\n", "\r\n"))).toMatchObject(draft);
     expect(parse(buildPreset(opened))).toEqual(parse(stored));
     opened.landings[0].udp = !udp;
     const saved = buildPreset(opened);
@@ -103,16 +102,51 @@ describe("Elysium preset", () => {
     expect(parse(saved)).toEqual(expected);
     expect(buildPreset(readPreset(saved)!)).toBe(saved);
     expect(parse(buildPreset(draft)).rules).toHaveLength(23);
-    for (const custom of [
-      stored.replace("91.105.192.0/23,全部", "91.105.192.0/23,DIRECT"),
-      stored.replace("91.108.56.0/22", "192.0.2.0/24"),
-      stored.replace("MATCH,全部", "MATCH,DIRECT"),
-      stored.replace("  - MATCH,全部", "  - DOMAIN,extra.example,DIRECT\n  - MATCH,全部"),
-      stored.replace("  - IP-CIDR,185.76.151.0/24,全部,no-resolve\n", ""),
-      stored.replace("cache-algorithm: arc", "cache-algorithm: lru"),
-      stored.replace(/^#.*\n/, ""),
-      stored + "custom: true\n",
-    ]) expect(readPreset(custom)).toBeUndefined();
+  });
+  it.each([false, true])("retains DNS, rule order and extensions when the preset header is present: %s", header => {
+    const draft = example();
+    draft.landings = [{ ...newLanding(), name: "东京", server: "203.0.113.7", port: "1080" }];
+    const original = buildPreset(draft);
+    expect(parse(original).dns.fallback).toEqual(["https://1.1.1.1/dns-query", "https://8.8.8.8/dns-query"]);
+    const stored = (header ? original : original.replace(/^#.*\n/, ""))
+      .replace("1.1.1.1/dns-query", "doh.360.cn/dns-query")
+      .replace("8.8.8.8/dns-query", "doh.onedns.net/dns-query")
+      .replace("cache-algorithm: arc", "cache-algorithm: lru # keep this")
+      .replace("  - MATCH,全部", "  - DOMAIN,extra.example,DIRECT\n  - MATCH,DIRECT")
+      + "custom: { enabled: true }\n";
+    const opened = readPreset(stored)!;
+    expect(opened).toMatchObject(draft);
+    expect(buildPreset(opened)).toBe(stored);
+    opened.landings[0].udp = true;
+    const expected = parse(stored);
+    expected.proxies[0].udp = true;
+    const saved = buildPreset(opened);
+    expect(saved).toContain("# keep this");
+    expect(parse(saved)).toEqual(expected);
+    const reopened = readPreset(saved)!;
+    reopened.subscriptions.push({ name: "备用", url: "https://backup.example/sub" });
+    reopened.preconnect = false;
+    const updated = parse(buildPreset(reopened));
+    expect(updated.dns).toEqual(expected.dns);
+    expect(updated.rules).toEqual(expected.rules);
+    expect(updated.custom).toEqual(expected.custom);
+    expect(updated["proxy-groups"][1].use).toEqual(["备用"]);
+    expect(updated["elysium-socks5-preconnect"]).toBe(false);
+    expect(buildPreset(draft)).toBe(original);
+  });
+  it("protects unrepresentable same-name sources against a lossy save", () => {
+    const draft = example();
+    const canonical = buildPreset(draft);
+    for (const source of [
+      "rules: []", "# Elysium World preset v1\nmode: [", canonical + "mode: global\n",
+      canonical.replace("type: select", "type: url-test"),
+      canonical.replace("interval: 300", "interval: 900"),
+      canonical.replace("  - MATCH,全部", "  - *missing"),
+      canonical + "#".repeat(512 * 1024),
+    ]) {
+      expect(readPreset(source)).toBeUndefined();
+      expect(() => buildPreset({ ...draft, source })).toThrow();
+    }
   });
   it("keeps reading presets created before provider health checks and DNS defaults were added", () => {
     const draft = example();
@@ -125,8 +159,11 @@ describe("Elysium preset", () => {
     for (const key of ["cache-algorithm", "prefer-h3", "use-hosts", "use-system-hosts"]) delete oldConfig.dns[key];
     const old = current.slice(0, current.indexOf("\n") + 1) + stringify(oldConfig, { lineWidth: 0 });
     expect(old).not.toBe(current);
-    expect(readPreset(old)).toEqual(draft);
-    expect(readPreset(old.replaceAll("\n", "\r\n"))).toEqual(draft);
-    expect(readPreset(old.replace("mode: rule\n", "mode: rule\ncustom: true\n"))).toBeUndefined();
+    expect(readPreset(old)).toMatchObject(draft);
+    expect(readPreset(old.replaceAll("\n", "\r\n"))).toMatchObject(draft);
+    const opened = readPreset(old)!;
+    opened.landings[0].udp = true;
+    oldConfig.proxies[0].udp = true;
+    expect(parse(buildPreset(opened))).toEqual(oldConfig);
   });
 });

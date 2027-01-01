@@ -1,4 +1,4 @@
-import { parse, stringify } from "yaml";
+import { isMap, parseDocument, stringify } from "yaml";
 
 // Use a dedicated profile. A user's imported Elysium-01.yaml remains editable.
 export const presetId = "Elysium";
@@ -20,8 +20,8 @@ export interface Preset {
   subscriptions: Subscription[];
   landings: Landing[];
   preconnect: boolean;
-  // Older OS startup scripts also inserted Telegram ranges into source.yaml.
-  hasTelegramRules?: true;
+  // Kept in this editor session only. Never regenerate unrelated settings on save.
+  readonly source?: string;
 }
 
 export function newPreset(): Preset {
@@ -111,16 +111,9 @@ const rules = [
   "RULE-SET,pixiv / Domain,pixiv", "RULE-SET,China / Domain,DIRECT", "GEOSITE,cn,DIRECT",
   "RULE-SET,China / IP,DIRECT,no-resolve", "GEOIP,CN,DIRECT,no-resolve", "MATCH,全部",
 ];
-// Exact source_additions block from world_apply_runtime_fix. The other
-// runtime-only IP ranges must never be copied into the editable document.
-const rulesWithTelegram = [
-  ...rules.slice(0, -1),
-  "IP-CIDR,91.105.192.0/23,全部,no-resolve",
-  "IP-CIDR,91.108.56.0/22,全部,no-resolve",
-  "IP-CIDR,185.76.151.0/24,全部,no-resolve",
-  "IP-CIDR6,2a0a:f280::/32,全部,no-resolve",
-  rules[rules.length - 1],
-];
+// These are the only sections the form owns. DNS, routing and extensions
+// belong to the stored document, even if their defaults change in a new release.
+const formKeys = ["elysium-socks5-preconnect", "proxy-providers", "proxies", "proxy-groups"] as const;
 
 function presetConfiguration(draft: Preset, legacy = false) {
   const names = draft.subscriptions.map(subName);
@@ -165,15 +158,9 @@ function presetConfiguration(draft: Preset, legacy = false) {
       "fake-ip-filter": ["*.lan", "*.local", "*.arpa", "time.*.com", "ntp.*.com", "+.market.xiaomi.com",
         "localhost.ptlogin2.qq.com", "*.msftncsi.com", "www.msftconnecttest.com"],
     },
-    "rule-providers": resources, rules: draft.hasTelegramRules ? rulesWithTelegram : rules,
+    "rule-providers": resources, rules,
   };
   return config;
-}
-
-export function buildPreset(draft: Preset): string {
-  const issue = presetProblem(draft);
-  if (issue) throw new Error(issue);
-  return marker + stringify(presetConfiguration(draft), { lineWidth: 0 });
 }
 
 function stable(value: unknown): unknown {
@@ -185,28 +172,56 @@ function stable(value: unknown): unknown {
   return value;
 }
 
-// Only edit documents we can round-trip. Never replace a manually authored namesake.
+function same(left: unknown, right: unknown) {
+  return JSON.stringify(stable(left)) === JSON.stringify(stable(right));
+}
+
+function decodePreset(source: string) {
+  if (source.length > 512 * 1024) return;
+  const document = parseDocument(source);
+  if (document.errors.length || document.warnings.length || !isMap(document.contents)) return;
+  const doc = document.toJS({ maxAliasCount: 0 });
+  const providers = doc["proxy-providers"];
+  const subscriptions = doc["proxy-groups"].filter((g: { use?: string[] }) => g.use)
+    .map((g: { use: string[] }) => ({ name: g.use[0], url: providers[g.use[0]].url }));
+  const landings = doc.proxies.map((p: Record<string, unknown>) => ({
+    name: p.name, server: p.server, type: p.type, port: String(p.port),
+    username: p.username ?? "", password: p.password ?? "", udp: p.udp,
+  }));
+  const draft: Preset = { subscriptions, landings, preconnect: !landings.length || doc["elysium-socks5-preconnect"], source };
+  if (presetProblem(draft)) return;
+
+  // Older forms omitted provider health checks. A lost YAML comment must not
+  // prevent recovery when the subscription, landing and group structure matches.
+  const legacy = !Object.hasOwn(providers[subscriptions[0].name], "health-check");
+  const before = presetConfiguration(draft, legacy);
+  if (!formKeys.every(key => same(doc[key], before[key]))) return;
+  return { draft, document, doc, before, legacy };
+}
+
 export function readPreset(source: string): Preset | undefined {
-  const normalized = source.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n").replaceAll("\r", "\n");
-  if (!normalized.startsWith(marker) || normalized.length > 512 * 1024) return;
   try {
-    const doc = parse(normalized, { maxAliasCount: 0 });
-    const subscriptions = doc["proxy-groups"].filter((g: { use?: string[] }) => g.use)
-      .map((g: { use: string[] }) => ({ name: g.use[0], url: doc["proxy-providers"][g.use[0]].url }));
-    const landings = doc.proxies.map((p: Record<string, unknown>) => ({
-      name: p.name, server: p.server, type: p.type, port: String(p.port),
-      username: p.username ?? "", password: p.password ?? "", udp: p.udp,
-    }));
-    const draft: Preset = { subscriptions, landings, preconnect: !landings.length || doc["elysium-socks5-preconnect"] };
-    // Length selects a candidate only. The full comparison below still checks
-    // every rule, its position and outbound, and all non-form settings.
-    if (doc.rules?.length === rulesWithTelegram.length) draft.hasTelegramRules = true;
-    if (presetProblem(draft)) return;
-    // The device may normalize line endings or trailing whitespace when it
-    // stores a profile. Early preset releases also omitted provider health
-    // checks and four DNS defaults, so accept both known generated shapes.
-    const actual = JSON.stringify(stable(doc));
-    if ([false, true].some(legacy =>
-      JSON.stringify(stable(presetConfiguration(draft, legacy))) === actual)) return draft;
-  } catch { /* Only return validated, lossless form data. */ }
+    return decodePreset(source)?.draft;
+  } catch { /* The fixed preset stays protected if its fields cannot be read. */ }
+}
+
+export function buildPreset(draft: Preset): string {
+  const issue = presetProblem(draft);
+  if (issue) throw new Error(issue);
+  if (draft.source === undefined) return marker + stringify(presetConfiguration(draft), { lineWidth: 0 });
+
+  const original = decodePreset(draft.source);
+  if (!original) throw new Error("无法安全读取原预设。");
+  const { document, doc, before, legacy } = original;
+  const next = presetConfiguration(draft, legacy);
+  const changes = formKeys.filter(key => !same(before[key], next[key]));
+  if (!changes.length) return draft.source;
+  for (const key of changes) {
+    document.set(key, document.createNode(next[key]));
+    doc[key] = next[key];
+  }
+  const result = document.toString({ lineWidth: 0 });
+  // Refuse a lossy serialization, including changes outside the edited fields.
+  if (!same(decodePreset(result)?.doc, doc)) throw new Error("无法完整保留原配置。");
+  return result;
 }

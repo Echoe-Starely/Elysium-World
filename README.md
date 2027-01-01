@@ -62,9 +62,11 @@ World 1.1.21 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC�
 | `全部` 或某个应用 | 选择 `落地ip`，让对应流量使用这条链路 |
 
 <details>
-<summary>为什么有时会看到 YAML 编辑器？</summary>
+<summary>预设和导入的配置有什么区别？</summary>
 
-预设表单管理的是 World 能识别并完整还原的配置。对于同名但包含未知自定义规则的配置，World 会保留 YAML 编辑方式，避免保存表单时丢失规则。已有的 `Elysium-01` 与固定预设相互独立。详见[预设识别与兼容说明](console/README.md)。
+`Elysium.yaml` 是固定预设，始终显示订阅和落地表单。修改备用 DNS、增补分流规则或丢失首行注释后，预设入口依然保留。编辑订阅和落地时，World 会保留原有的 DNS 和规则。
+
+如果无法安全读取订阅或落地，World 会暂停编辑并保留原配置。点击「重新读取」可重试。要直接编辑 YAML，请用其他名称导入配置。已有的 `Elysium-01` 与固定预设相互独立。详见[预设识别与兼容说明](console/README.md)。
 
 </details>
 

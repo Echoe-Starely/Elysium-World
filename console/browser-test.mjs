@@ -312,7 +312,8 @@ try {
         "  - IP-CIDR,185.76.151.0/24,全部,no-resolve",
         "  - IP-CIDR6,2a0a:f280::/32,全部,no-resolve",
         "  - MATCH,全部",
-      ].join("\n"))+"\n";
+      ].join("\n")).replace("1.1.1.1/dns-query", "doh.360.cn/dns-query")
+        .replace("8.8.8.8/dns-query", "doh.onedns.net/dns-query")+"\n";
       const expected=parse(patched);
       assert.equal(expected.rules.length,27);
       assert.equal(expected["proxy-groups"].length,7);
@@ -338,12 +339,21 @@ try {
       await text("1 个订阅 · 1 个落地 · 规则分流").waitFor();
       assert.equal((await udp.innerText()).trim(),"开启");
       await check("udp-on");
-      // A previous manual profile named Elysium must never be converted implicitly.
+      // The reserved entry stays a form even when its source cannot be mapped.
       await text("Elysium-01").click();
+      await page.locator(".world-yaml-editor").waitFor();
+      const beforeConflict = writes.length;
       yaml.set("Elysium","mode: rule\nrules: []\n");
       await text("Elysium.yaml").click();
-      await text("同名配置含有自定义内容，已保留原编辑方式。").waitFor();
-      assert.equal(await page.locator(".world-yaml-editor").inputValue(),yaml.get("Elysium"));
+      await text("预设尚未载入").waitFor();
+      assert.equal(await page.locator(".world-yaml-editor").count(), 0);
+      assert.equal(await field("订阅链接 1").isDisabled(), true);
+      assert.equal(await text("保存并更新节点").count(), 0);
+      yaml.set("Elysium",patched.replace(/^#.*\n/, "").replace("MATCH,全部","MATCH,DIRECT"));
+      await text("重新读取").click();
+      await text("1 个订阅 · 1 个落地 · 规则分流").waitFor();
+      assert.equal(await field("订阅链接 1").inputValue(), "https://a.example/sub");
+      assert.equal(writes.length, beforeConflict);
       await checkWorldRefresh(page, patched, check);
       assert.deepEqual(errors,[]);
       console.log(width,theme,"PASS");

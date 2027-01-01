@@ -6,6 +6,7 @@ import { maxSubscriptions, newLanding, presetProblem, type Preset } from "../ser
 
 const props = defineProps<{
   draft: Preset;
+  unavailable: boolean;
   disabled: boolean;
   dirty: boolean;
   saved: boolean;
@@ -50,7 +51,8 @@ async function submit() {
   <div class="world-preset">
     <div class="world-card-title world-source-heading">
       <div><h2>Elysium.yaml</h2>
-        <small>{{ draft.subscriptions.length }} 个订阅 · {{ draft.landings.length }} 个落地 · 规则分流</small>
+        <small v-if="unavailable">预设尚未载入</small>
+        <small v-else>{{ draft.subscriptions.length }} 个订阅 · {{ draft.landings.length }} 个落地 · 规则分流</small>
       </div>
       <ActionButton v-if="saved" glass :action="activate" :disabled="disabled || active || dirty">
         {{ active ? "当前使用" : "启用配置" }}
@@ -107,7 +109,7 @@ async function submit() {
     </section>
 
     <p v-if="attempted && problem" role="alert" class="world-editor-status world-editor-error">{{ problem }}</p>
-    <div class="world-editor-actions">
+    <div v-if="!unavailable" class="world-editor-actions">
       <ActionButton class="world-primary" :disabled="disabled" :action="submit">
         {{ saved && !dirty ? "更新节点列表" : "保存并更新节点" }}
       </ActionButton>
