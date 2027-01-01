@@ -36,7 +36,7 @@ Elysium World 是运行在 [Elysium OS](https://github.com/Echoe-Starely/Elysium
 | 自定义配置 | 可以导入自己的 YAML，保留原有配置并在配置列表里切换。 |
 | 运行诊断 | 在路由器上处理 DNS、TCP 和 UDP 流量，通过控制面板、访问查询和日志查看线路选择。 |
 
-World 1.1.21 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
+World 1.1.22 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC、AnyTLS 等节点。使用自定义 YAML 时，可以用 `dialer-proxy` 指定前置节点或策略组。各协议的配置字段、插件和 UDP 支持见[原生节点兼容性](Documentation/NODE_COMPATIBILITY.md)。
 
 ## 第一次配置
 
@@ -74,7 +74,7 @@ World 1.1.21 支持 Hysteria2（HY2）、Shadowsocks、WireGuard、VMess、TUIC�
 
 在「生态 → Elysium World」中点击「检查更新」，即可单独更新 World。若需本地安装，从 [Releases](https://github.com/Echoe-Starely/Elysium-World/releases/latest) 下载 `elysium-world.elyapp`，在「生态 → 安装应用」中选择它，核对来源和版本后确认。
 
-**World 1.1.21 需要 Elysium OS r1294 或更高版本。** 本版改进 UDP 地址复核和代理 HTTP/3 的间歇超时判断，保留原有「访问查询」和管理服务。安装时会重新加载应用，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
+**World 1.1.22 需要 Elysium OS r1294 或更高版本。** 本版将「订阅」里的 Elysium.yaml 固定为预设表单，沿用 1.1.21 的管理服务和转发核心。安装时会重新加载应用，已有连接可能短暂中断。建议避开通话、游戏或重要下载时段安装。升级前保存正在编辑的配置，安装完成后刷新管理页面。
 
 透明 UDP/443 连接恢复域名时，如果 DNS 返回的公网地址与客户端选择的地址不同，World 会在现有时间预算内按配置重新核对。只有有效应答包含原始 IP，且地址归属和分流规则都允许，才会继续转发。详见[UDP 地址复核](Documentation/DNS_HEALTH.md#透明-udp-的地址复核)。
 

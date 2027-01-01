@@ -1,6 +1,6 @@
 # World 原生节点兼容性
 
-本页说明 World 1.1.21 的 x86-64 完整安装包。旧版用户可在「生态 → Elysium World → 检查更新」中升级。本版改进透明 UDP 的地址复核和代理 HTTP/3 回落，直连 UDP 不参与回落。安装时已有连接可能需要重连。
+本页说明 World 1.1.22 的 x86-64 完整安装包。旧版用户可在「生态 → Elysium World → 检查更新」中升级。本版修复订阅页的固定预设，节点协议支持和转发行为与 1.1.21 相同。安装时已有连接可能需要重连。
 
 完整的 x86-64 Linux 构建把客户端编进一个 `world-core` 进程。World 的 Rust 代码负责读取配置、策略选择、解析入口地址、连接生命周期和转发。已有的 Rust 客户端优先使用，部分协议和扩展选项调用静态链接的 [Mihomo v1.19.36 出站库](https://github.com/MetaCubeX/mihomo/tree/v1.19.36/adapter/outbound)。EasyTier SDK 在进程内运行随库提供的 WASM 模块。设备上无需单独启动 Mihomo、sing-box、插件程序或管理浏览器。
 
